@@ -1,4 +1,9 @@
-import { AppSettings, CloudUser, CloudWorkspaceData, CoupleMember, Cycle, MigrationSnapshot, SharedAppSettings } from '../../types';
+import { AppSettings, CloudUser, CloudWorkspaceData, CoupleMember, Cycle, MigrationSnapshot } from '../../types';
+import type { PendingEdit } from './edits';
+import type { FreshStartReview } from './migration';
+
+// A failed local identity check must lock the chart, even during an offline retry.
+export class SessionReadError extends Error {}
 
 export interface AuthCredentials {
   email: string;
@@ -14,7 +19,12 @@ export interface GoogleCredentials {
 export interface CloudRepository {
   isConfigured(): boolean;
   isGoogleSignInConfigured(): boolean;
-  subscribeToAuth(onChange: (user: CloudUser | null) => void, onError?: (error: Error) => void): () => void;
+  subscribeToAuth(
+    onChange: (user: CloudUser | null) => void,
+    onError?: (error: Error) => void,
+    onRestoring?: (uid: string) => void,
+    cachedUid?: string,
+  ): () => void;
   signInWithEmail(credentials: AuthCredentials): Promise<void>;
   signUpWithEmail(credentials: AuthCredentials): Promise<void>;
   signInWithGoogle(credentials: GoogleCredentials): Promise<void>;
@@ -22,10 +32,9 @@ export interface CloudRepository {
   getUserProfile(uid: string): Promise<CloudUser | null>;
   subscribeToWorkspace(coupleId: string, onChange: (data: CloudWorkspaceData) => void, onError: (error: Error) => void): () => void;
   createWorkspace(owner: CloudUser, settings: AppSettings): Promise<string>;
-  uploadMigration(coupleId: string, user: CloudUser, snapshot: MigrationSnapshot): Promise<void>;
-  updateSharedSettings(coupleId: string, user: CloudUser, settings: Partial<SharedAppSettings>): Promise<void>;
-  saveCycle(coupleId: string, user: CloudUser, cycle: Cycle): Promise<void>;
-  deleteCycle(coupleId: string, cycleId: string): Promise<void>;
+  uploadMigration(coupleId: string, user: CloudUser, snapshot: MigrationSnapshot, reviewed?: Cycle[]): Promise<void>;
+  replaceTestCycle(review: FreshStartReview): Promise<boolean>;
+  commitEdit(change: PendingEdit): Promise<void>;
   createInviteCode(coupleId: string, owner: CloudUser): Promise<string>;
   joinWorkspaceWithInvite(user: CloudUser, inviteCode: string): Promise<string>;
   removeMember(coupleId: string, owner: CloudUser, memberUid: string): Promise<void>;

@@ -10,9 +10,10 @@ import {
 } from 'firebase/auth';
 import {
   collection,
-  deleteDoc,
   doc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   getDoc,
   onSnapshot,
   orderBy,
@@ -28,10 +29,11 @@ import { AppSettings, CloudUser, CloudWorkspaceData, CoupleMember, CoupleWorkspa
 import { normalizeCycleData } from '../../utils/cycleData';
 import { isEmailInDogfoodAllowlist, normalizeDogfoodAccessEmail } from './access';
 import { createInviteCode as createRawInviteCode, hashInviteSecret, parseInviteCode } from './inviteCodes';
-import { getDogfoodAllowedEmails, getFirebaseServices, isDogfoodBuild, isFirebaseConfigured, isGoogleConfigured } from './firebase';
-import { AuthCredentials, CloudRepository } from './repository';
-import { toSharedSettings } from './migration';
+import { deferOfflineRestore, getDogfoodAllowedEmails, getFirebaseServices, isDogfoodBuild, isFirebaseConfigured, isGoogleConfigured } from './firebase';
+import { AuthCredentials, CloudRepository, SessionReadError } from './repository';
+import { reviewExtension, sameCycle, toSharedSettings, validateFreshStart } from './migration';
 import { dayLogToFirestore } from './serialization';
+import { applyDay, isTransient } from './edits';
 
 const DOGFOOD_ACCESS_ERROR =
   'This dogfood build is limited to approved testers. Ask the family chart owner to add this account to the Firebase dogfood allowlist.';
@@ -122,14 +124,14 @@ async function assertDogfoodAccess(email?: string | null, uid?: string | null): 
 
   const { db } = getFirebaseServices();
   if (uid) {
-    const uidAccessSnapshot = await getDoc(doc(db, 'dogfoodAllowedUsers', uid));
-    if (uidAccessSnapshot.exists() && uidAccessSnapshot.data().enabled !== false) {
+    const uidAccessSnapshot = await getDocFromServer(doc(db, 'dogfoodAllowedUsers', uid));
+    if (uidAccessSnapshot.exists() && uidAccessSnapshot.data().enabled === true) {
       return;
     }
   }
 
-  const accessSnapshot = await getDoc(doc(db, 'dogfoodAllowedEmails', normalizedEmail));
-  if (!accessSnapshot.exists() || accessSnapshot.data().enabled === false) {
+  const accessSnapshot = await getDocFromServer(doc(db, 'dogfoodAllowedEmails', normalizedEmail));
+  if (!accessSnapshot.exists() || accessSnapshot.data().enabled !== true) {
     throw new Error(DOGFOOD_ACCESS_ERROR);
   }
 }
@@ -146,7 +148,7 @@ function assertConfiguredDogfoodAccess(email?: string | null): void {
 async function ensureUserProfile(user: User): Promise<CloudUser> {
   const { db } = getFirebaseServices();
   const userRef = doc(db, 'users', user.uid);
-  const existing = await getDoc(userRef);
+  const existing = await getDocFromServer(userRef);
   const existingData = existing.exists() ? (existing.data() as Partial<CloudUser>) : null;
 
   await setDoc(userRef, {
@@ -154,8 +156,8 @@ async function ensureUserProfile(user: User): Promise<CloudUser> {
     displayName: user.displayName || existingData?.displayName || null,
     email: user.email || existingData?.email || null,
     photoURL: user.photoURL || existingData?.photoURL || null,
-    activeCoupleId: existingData?.activeCoupleId || null,
-    createdAt: existingData ? (existingData as Record<string, unknown>).createdAt : serverTimestamp(),
+    // Session refresh must not overwrite a family selected by a concurrent join.
+    ...(!existingData ? { activeCoupleId: null, createdAt: serverTimestamp() } : {}),
     lastSignedInAt: serverTimestamp(),
   }, { merge: true });
 
@@ -171,43 +173,65 @@ export const firestoreCycleRepository: CloudRepository = {
     return isGoogleConfigured();
   },
 
-  subscribeToAuth(onChange, onError) {
+  subscribeToAuth(onChange, onError, onRestoring, cachedUid) {
     if (!isFirebaseConfigured()) {
       onChange(null);
       return () => undefined;
     }
 
-    const { auth } = getFirebaseServices();
-    return onAuthStateChanged(auth, async user => {
+    let generation = 0;
+    let cancelled = false;
+    const observe = () => onAuthStateChanged(getFirebaseServices().auth, async user => {
+      if (cancelled) return;
+      const currentGeneration = ++generation;
       if (!user) {
         onChange(null);
         return;
       }
 
+      onRestoring?.(user.uid);
       try {
         await assertDogfoodAccess(user.email, user.uid);
         const profile = await ensureUserProfile(user);
-        onChange(profile);
-      } catch {
-        await firebaseSignOut(auth);
-        onError?.(new Error('Sign-in succeeded, but this account could not open the dogfood family chart. Confirm the account is allowlisted and try again.'));
-        onChange(null);
+        if (currentGeneration === generation) onChange(profile);
+      } catch (error) {
+        // Authorization/network failures must not destroy a valid Auth session.
+        if (currentGeneration === generation) {
+          onError?.(isTransient(error) && error instanceof Error ? error :
+            new Error('Unable to open your family chart. Check your connection and retry. If this continues, confirm that this account is approved for dogfood.'));
+        }
       }
     });
+    let unsubscribe: (() => void) | undefined;
+    if (cachedUid) {
+      void deferOfflineRestore(cachedUid, () => {
+        if (!cancelled) onRestoring?.(cachedUid);
+      }).then(offline => {
+        if (cancelled) return;
+        if (offline) {
+          onError?.(Object.assign(new Error('Waiting for a connection.'), { code: 'unavailable' }));
+        } else {
+          unsubscribe = observe();
+        }
+      }).catch(error => {
+        if (!cancelled) onError?.(error instanceof SessionReadError ? error :
+          new Error('Saved sign-in could not be opened. Restart Dogfood and retry.'));
+      });
+    } else {
+      unsubscribe = observe();
+    }
+    return () => {
+      cancelled = true;
+      generation++;
+      unsubscribe?.();
+    };
   },
 
   async signInWithEmail({ email, password }) {
     const { auth } = getFirebaseServices();
     const normalizedEmail = normalizeDogfoodAccessEmail(email);
     assertConfiguredDogfoodAccess(normalizedEmail);
-    const credential = await signInWithEmailAndPassword(auth, normalizedEmail, password);
-    try {
-      await assertDogfoodAccess(credential.user.email, credential.user.uid);
-      await ensureUserProfile(credential.user);
-    } catch (error) {
-      await firebaseSignOut(auth);
-      throw error;
-    }
+    await signInWithEmailAndPassword(auth, normalizedEmail, password);
   },
 
   async signUpWithEmail({ email, password, displayName }) {
@@ -215,16 +239,9 @@ export const firestoreCycleRepository: CloudRepository = {
     const normalizedEmail = normalizeDogfoodAccessEmail(email);
     assertConfiguredDogfoodAccess(normalizedEmail);
     const credential = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
-    try {
-      await assertDogfoodAccess(credential.user.email, credential.user.uid);
-    } catch (error) {
-      await firebaseSignOut(auth);
-      throw error;
-    }
     if (displayName?.trim()) {
       await updateProfile(credential.user, { displayName: displayName.trim() });
     }
-    await ensureUserProfile(credential.user);
   },
 
   async signInWithGoogle({ idToken, accessToken }) {
@@ -234,16 +251,7 @@ export const firestoreCycleRepository: CloudRepository = {
 
     const { auth } = getFirebaseServices();
     const credential = GoogleAuthProvider.credential(idToken || undefined, accessToken || undefined);
-    const userCredential = await signInWithCredential(auth, credential);
-
-    try {
-      await assertDogfoodAccess(userCredential.user.email, userCredential.user.uid);
-    } catch (error) {
-      await firebaseSignOut(auth);
-      throw error;
-    }
-
-    await ensureUserProfile(userCredential.user);
+    await signInWithCredential(auth, credential);
   },
 
   async signOut() {
@@ -278,17 +286,20 @@ export const firestoreCycleRepository: CloudRepository = {
     };
 
     const unsubscribers = [
-      onSnapshot(doc(db, 'couples', coupleId), snapshot => {
+      onSnapshot(doc(db, 'couples', coupleId), { includeMetadataChanges: true }, snapshot => {
+        if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
         hasCoupleSnapshot = true;
         couple = snapshot.exists() ? toCouple(snapshot.id, snapshot.data()) : null;
         emit();
       }, onError),
-      onSnapshot(query(collection(db, 'couples', coupleId, 'cycles'), orderBy('startDate', 'asc')), snapshot => {
+      onSnapshot(query(collection(db, 'couples', coupleId, 'cycles'), orderBy('startDate', 'asc')), { includeMetadataChanges: true }, snapshot => {
+        if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
         hasCyclesSnapshot = true;
         cycles = snapshot.docs.map(item => toCycle(item.id, item.data()));
         emit();
       }, onError),
-      onSnapshot(doc(db, 'couples', coupleId, 'settings', 'app'), snapshot => {
+      onSnapshot(doc(db, 'couples', coupleId, 'settings', 'app'), { includeMetadataChanges: true }, snapshot => {
+        if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
         hasSettingsSnapshot = true;
         if (snapshot.exists()) {
           const data = snapshot.data();
@@ -299,7 +310,8 @@ export const firestoreCycleRepository: CloudRepository = {
         }
         emit();
       }, onError),
-      onSnapshot(collection(db, 'couples', coupleId, 'members'), snapshot => {
+      onSnapshot(collection(db, 'couples', coupleId, 'members'), { includeMetadataChanges: true }, snapshot => {
+        if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
         hasMembersSnapshot = true;
         members = snapshot.docs.map(item => toMember(item.id, item.data()));
         emit();
@@ -341,58 +353,165 @@ export const firestoreCycleRepository: CloudRepository = {
     return coupleRef.id;
   },
 
-  async uploadMigration(coupleId, user, snapshot) {
-    const { db } = getFirebaseServices();
-    const batch = writeBatch(db);
-
-    snapshot.cycles.forEach(cycle => {
-      batch.set(doc(db, 'couples', coupleId, 'cycles', cycle.id), {
-        ...cycleToFirestore(cycle, user.uid),
-        createdAt: serverTimestamp(),
-        createdBy: user.uid,
+  async uploadMigration(coupleId, user, snapshot, reviewed = []) {
+    const { db, auth } = getFirebaseServices();
+    if (!snapshot.cycles.length || snapshot.cycles.length > 450) {
+      throw new Error('Upload requires between 1 and 450 cycles. Your backup has not been changed.');
+    }
+    const plan = reviewExtension(snapshot.cycles, reviewed);
+    if (!plan.writes.length) throw new Error('Your family chart is already up to date.');
+    const coupleRef = doc(db, 'couples', coupleId);
+    await runTransaction(db, async transaction => {
+      const couple = await transaction.get(coupleRef);
+      if (!couple.exists() || couple.data().deletedAt) {
+        throw new Error('This family chart is not available.');
+      }
+      // Current clients update the root atomically with cycle writes, so concurrent
+      // changes retry this check. Read each target too, including for older clients.
+      const existing = await getDocsFromServer(collection(db, 'couples', coupleId, 'cycles'));
+      const previous = new Map(reviewed.map(cycle => [cycle.id, cycle]));
+      const stale = new Error('The family chart changed. Check the latest chart before importing again.');
+      if (reviewed.length) {
+        const owner = await transaction.get(doc(db, 'couples', coupleId, 'members', user.uid));
+        if (!owner.exists() || owner.data().role !== 'owner' || owner.data().removedAt ||
+            existing.docs.length !== reviewed.length || existing.docs.some(item => !previous.has(item.id))) throw stale;
+      } else if (!existing.empty) throw new Error('This family chart already has cloud data. Nothing was uploaded.');
+      for (const cycle of snapshot.cycles) {
+        const target = await transaction.get(doc(db, 'couples', coupleId, 'cycles', cycle.id));
+        const prior = previous.get(cycle.id);
+        if (prior) {
+          if (!target.exists() || !sameCycle(toCycle(cycle.id, target.data()), prior)) throw stale;
+        } else if (target.exists()) throw new Error('A cycle already exists. Nothing was uploaded.');
+      }
+      if (auth.currentUser?.uid !== user.uid) throw stale;
+      for (const cycle of plan.writes) {
+        const ref = doc(db, 'couples', coupleId, 'cycles', cycle.id);
+        const values = cycleToFirestore(cycle, user.uid);
+        if (previous.has(cycle.id)) transaction.update(ref, values);
+        else transaction.set(ref, { ...values, createdAt: serverTimestamp(), createdBy: user.uid });
+      }
+      if (!reviewed.length) transaction.set(doc(db, 'couples', coupleId, 'settings', 'app'), {
+        ...toSharedSettings(snapshot.settings),
+        updatedAt: serverTimestamp(),
+        updatedBy: user.uid,
+      }, { merge: true });
+      transaction.update(coupleRef, {
+        updatedAt: serverTimestamp(),
+        updatedBy: user.uid,
       });
     });
-
-    batch.set(doc(db, 'couples', coupleId, 'settings', 'app'), {
-      ...toSharedSettings(snapshot.settings),
-      updatedAt: serverTimestamp(),
-      updatedBy: user.uid,
-    }, { merge: true });
-    batch.set(doc(db, 'couples', coupleId), {
-      updatedAt: serverTimestamp(),
-      updatedBy: user.uid,
-    }, { merge: true });
-
-    await batch.commit();
   },
 
-  async updateSharedSettings(coupleId, user, settings) {
-    const { db } = getFirebaseServices();
-    await setDoc(doc(db, 'couples', coupleId, 'settings', 'app'), {
-      ...settings,
-      updatedAt: serverTimestamp(),
-      updatedBy: user.uid,
-    }, { merge: true });
+  async replaceTestCycle({ uid, coupleId, previous, backup }) {
+    validateFreshStart(backup, previous);
+    const { db, auth } = getFirebaseServices();
+    const root = doc(db, 'couples', coupleId);
+    const cycles = collection(db, 'couples', coupleId, 'cycles');
+    const cycleRef = (id: string) => doc(db, 'couples', coupleId, 'cycles', id);
+    const stale = new Error('The account, family or chart changed. Review the chart again.');
+    if (auth.currentUser?.uid !== uid) throw stale;
+
+    await runTransaction(db, async tx => {
+      const family = await tx.get(root);
+      const owner = await tx.get(doc(db, 'couples', coupleId, 'members', uid));
+      const profile = await tx.get(doc(db, 'users', uid));
+      if (!family.exists() || family.data().deletedAt || family.data().createdBy !== uid ||
+          !owner.exists() || owner.data().role !== 'owner' || owner.data().removedAt ||
+          !profile.exists() || profile.data().activeCoupleId !== coupleId) throw stale;
+
+      // Joins consume an invite atomically. Check outstanding invites before listing members.
+      const invites = await getDocsFromServer(collection(db, 'couples', coupleId, 'inviteCodes'));
+      if (invites.docs.some(item => {
+        const { usedAt, expiresAt } = item.data();
+        return !usedAt && !(Date.parse(timestampToIso(expiresAt) || '') <= Date.now());
+      })) throw new Error('Wait for outstanding invite codes to expire before starting fresh.');
+      const members = await getDocsFromServer(collection(db, 'couples', coupleId, 'members'));
+      if (members.docs.some(m => m.id !== uid && !m.data().removedAt)) throw stale;
+
+      // Collection reads are outside the transaction. Pin the root (updated on every
+      // chart edit), the reviewed source, and every proposed destination by ID.
+      const existing = await getDocsFromServer(cycles);
+      if (existing.docs.length !== 1 || existing.docs[0].id !== previous.id) throw stale;
+      const source = await tx.get(cycleRef(previous.id));
+      if (!source.exists() || !sameCycle(toCycle(previous.id, source.data()), previous)) throw stale;
+      for (const cycle of backup.cycles) {
+        if ((await tx.get(cycleRef(cycle.id))).exists()) throw stale;
+      }
+      if (auth.currentUser?.uid !== uid) throw stale;
+      for (const cycle of backup.cycles) {
+        tx.set(cycleRef(cycle.id), {
+          ...cycleToFirestore(cycle, uid), createdAt: serverTimestamp(), createdBy: uid,
+        });
+      }
+      tx.delete(cycleRef(previous.id));
+      tx.update(root, { updatedAt: serverTimestamp(), updatedBy: uid });
+    });
+
+    // A failed readback is not a failed commit. Never retry the replacement here.
+    try {
+      const saved = await getDocsFromServer(cycles);
+      const byId = new Map(backup.cycles.map(c => [c.id, c]));
+      return saved.docs.length === byId.size && saved.docs.every(item => {
+        const expected = byId.get(item.id);
+        return expected && sameCycle(expected, toCycle(item.id, item.data()));
+      });
+    } catch {
+      return false;
+    }
   },
 
-  async saveCycle(coupleId, user, cycle) {
-    const { db } = getFirebaseServices();
-    const cycleRef = doc(db, 'couples', coupleId, 'cycles', cycle.id);
-    const existing = await getDoc(cycleRef);
-    await setDoc(cycleRef, {
-      ...cycleToFirestore(cycle, user.uid),
-      createdAt: existing.exists() ? existing.data().createdAt : serverTimestamp(),
-      createdBy: existing.exists() ? existing.data().createdBy : user.uid,
-    }, { merge: true });
-    await setDoc(doc(db, 'couples', coupleId), {
-      updatedAt: serverTimestamp(),
-      updatedBy: user.uid,
-    }, { merge: true });
-  },
-
-  async deleteCycle(coupleId, cycleId) {
-    const { db } = getFirebaseServices();
-    await deleteDoc(doc(db, 'couples', coupleId, 'cycles', cycleId));
+  async commitEdit({ uid, coupleId, id, deviceId, edit }) {
+    const { db, auth } = getFirebaseServices();
+    const root = doc(db, 'couples', coupleId);
+    const cycleRef = (key: string) => doc(db, 'couples', coupleId, 'cycles', key);
+    await runTransaction(db, async tx => {
+      const family = await tx.get(root);
+      if (auth.currentUser?.uid !== uid || !family.exists() || family.data().deletedAt) {
+        throw new Error('Family access changed.');
+      }
+      // One opaque receipt per installation. A restart between commit and
+      // local acknowledgement must not replay an edit over a newer spouse edit.
+      if (family.data().syncReceipts?.[deviceId] === id) return;
+      const conflict = new Error('The family chart changed. Review your local backup before retrying.');
+      const metadata = { updatedBy: uid, updatedAt: serverTimestamp() };
+      if (edit.kind === 'settings') {
+        tx.set(doc(db, 'couples', coupleId, 'settings', 'app'), {
+          ...edit.values, ...metadata,
+        }, { merge: true });
+      } else if (edit.kind === 'add') {
+        const target = cycleRef(edit.cycle.id);
+        if ((await tx.get(target)).exists()) throw conflict;
+        if (edit.closing) {
+          const previous = cycleRef(edit.closing.id);
+          const existing = await tx.get(previous);
+          if (!existing.exists() || existing.data().isComplete) throw conflict;
+          const completed = normalizeCycleData({
+            ...toCycle(edit.closing.id, existing.data()), endDate: edit.closing.endDate, isComplete: true,
+          });
+          tx.update(previous, cycleToFirestore(completed, uid));
+        } else if (!edit.cycle.isComplete) {
+          const current = await getDocsFromServer(collection(db, 'couples', coupleId, 'cycles'));
+          if (current.docs.some(item => !item.data().isComplete)) throw conflict;
+        }
+        tx.set(target, {
+          ...cycleToFirestore(edit.cycle, uid), createdBy: uid, createdAt: serverTimestamp(),
+        });
+      } else {
+        const ref = cycleRef(edit.cycleId);
+        const existing = await tx.get(ref);
+        if (edit.kind === 'delete') {
+          if (existing.exists() && !existing.data().isComplete) throw conflict;
+          if (existing.exists()) tx.delete(ref);
+        } else {
+          if (!existing.exists()) throw conflict;
+          const cycle = toCycle(edit.cycleId, existing.data());
+          if (cycle.endDate && edit.day.date > cycle.endDate) throw conflict;
+          tx.update(ref, cycleToFirestore(applyDay(cycle, edit), uid));
+        }
+      }
+      if (auth.currentUser?.uid !== uid) throw new Error('Account changed.');
+      tx.update(root, { ...metadata, ['syncReceipts.' + deviceId]: id });
+    });
   },
 
   async createInviteCode(coupleId, owner) {
@@ -423,7 +542,7 @@ export const firestoreCycleRepository: CloudRepository = {
     await runTransaction(db, async transaction => {
       const inviteSnapshot = await transaction.get(inviteRef);
       if (!inviteSnapshot.exists()) {
-        throw new Error('Invite code was not found.');
+        throw new Error('Invite not found. Paste the original text, not a screenshot. Capitalization before the dot matters.');
       }
 
       const invite = inviteSnapshot.data();

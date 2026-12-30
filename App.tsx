@@ -10,6 +10,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 
 import AppErrorBoundary from './src/components/AppErrorBoundary';
+import { DogfoodVersion } from './src/components/DogfoodVersion';
 import {
   AuthScreen,
   DashboardScreen,
@@ -22,7 +23,8 @@ import {
 } from './src/screens';
 import { COLORS, STRINGS } from './src/constants';
 import { shouldPromptForMigration } from './src/services/cloudSync/migration';
-import { useCycleStore } from './src/store';
+import { matchesScope } from './src/services/cloudSync/edits';
+import { initializeAppStore, useCycleStore } from './src/store';
 
 // Custom theme
 const theme = {
@@ -103,6 +105,23 @@ function AppLockScreen({
   );
 }
 
+function SyncStatus() {
+  const { cloudMode, cloudUser, activeCoupleId, pendingEdits, retryCloudSync } = useCycleStore();
+  const pending = pendingEdits.some(item => matchesScope(item, cloudUser?.uid, activeCoupleId));
+  if (cloudMode !== 'cached' && !pending) return null;
+  return (
+    <Button
+      compact
+      icon={cloudMode === 'cached' ? 'cloud-off-outline' : 'cloud-upload-outline'}
+      onPress={cloudMode === 'cached' ? retryCloudSync : undefined}
+      textColor="#fff"
+      accessibilityLabel={cloudMode === 'cached' ? 'Using saved chart. Retry sync' : 'Changes pending upload'}
+    >
+      {pending ? 'Pending' : 'Reconnecting'}
+    </Button>
+  );
+}
+
 // Tab Navigator
 function TabNavigator() {
   return (
@@ -118,6 +137,7 @@ function TabNavigator() {
           backgroundColor: COLORS.primary,
         },
         headerTintColor: '#FFF',
+        headerRight: () => <SyncStatus />,
         headerTitleStyle: {
           fontWeight: 'bold',
         },
@@ -175,36 +195,44 @@ function TabNavigator() {
 // Main App
 export default function App() {
   const [isReady, setIsReady] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const {
     activeCoupleId,
     cloudMode,
-    initializeCloudSync,
+    cloudError,
+    retryCloudSync,
+    signOutUser,
     migrationCompletedCoupleIds,
     migrationDismissedCoupleIds,
     pendingLocalMigration,
+    pendingMigrationCoupleId,
+    freshStartReview,
+    extensionOwnerUid,
+    cloudUser,
     settings,
   } = useCycleStore();
   const [isAppUnlocked, setIsAppUnlocked] = useState(false);
   const [isAppUnlocking, setIsAppUnlocking] = useState(false);
   const [appLockError, setAppLockError] = useState<string | null>(null);
 
-  useEffect(() => {
-    // Give the store time to hydrate from AsyncStorage
-    const timer = setTimeout(() => {
-      initializeCloudSync();
+  const startApp = useCallback(async () => {
+    setStorageError(null);
+    try {
+      await initializeAppStore();
       setIsReady(true);
-    }, 500);
-
-    return () => clearTimeout(timer);
-  }, [initializeCloudSync]);
+    } catch {
+      setStorageError('Saved data could not be opened. Retry without clearing app storage.');
+    }
+  }, []);
 
   useEffect(() => {
-    if (!settings.appLockEnabled) {
-      setIsAppUnlocked(true);
-      setAppLockError(null);
-    } else {
-      setIsAppUnlocked(false);
-    }
+    void startApp();
+  }, [startApp]);
+
+  useEffect(() => {
+    // A default (not yet hydrated) preference must never unlock a cached chart.
+    setIsAppUnlocked(false);
+    setAppLockError(null);
   }, [settings.appLockEnabled]);
 
   useEffect(() => {
@@ -247,23 +275,32 @@ export default function App() {
     return (
       <SafeAreaProvider>
         <PaperProvider theme={theme}>
-          <LoadingScreen />
+          {storageError ? (
+            <View style={styles.loadingContainer}>
+              <Text style={styles.loadingText}>{storageError}</Text>
+              <Button icon="refresh" mode="contained" onPress={startApp}>Retry</Button>
+            </View>
+          ) : <LoadingScreen />}
           <StatusBar style="dark" />
         </PaperProvider>
       </SafeAreaProvider>
     );
   }
 
-  const shouldShowMigration = cloudMode === 'ready' &&
+  const showFreshStart = cloudMode === 'ready' && !!freshStartReview &&
+    freshStartReview.uid === cloudUser?.uid && freshStartReview.coupleId === activeCoupleId;
+  const shouldShowMigration = showFreshStart || (cloudMode === 'ready' &&
+    (!extensionOwnerUid || extensionOwnerUid === cloudUser?.uid) &&
+    (!pendingMigrationCoupleId || pendingMigrationCoupleId === activeCoupleId) &&
     shouldPromptForMigration(
       pendingLocalMigration,
       activeCoupleId,
       migrationDismissedCoupleIds,
       migrationCompletedCoupleIds
-    );
+    ));
   const shouldShowAppLock = Boolean(settings.appLockEnabled) &&
     !isAppUnlocked &&
-    (cloudMode === 'local' || cloudMode === 'ready' || cloudMode === 'error');
+    (cloudMode === 'local' || cloudMode === 'cached' || cloudMode === 'ready' || cloudMode === 'error');
 
   return (
     <SafeAreaProvider>
@@ -279,8 +316,17 @@ export default function App() {
           {cloudMode === 'signed-out' && <AuthScreen />}
           {!shouldShowAppLock && cloudMode === 'workspace-required' && <WorkspaceScreen />}
           {!shouldShowAppLock && (cloudMode === 'restoring-auth' || cloudMode === 'syncing') && <LoadingScreen />}
-          {!shouldShowAppLock && shouldShowMigration && <MigrationScreen />}
-          {!shouldShowAppLock && (cloudMode === 'local' || (cloudMode === 'ready' && !shouldShowMigration) || cloudMode === 'error') && (
+          {!shouldShowAppLock && shouldShowMigration && <MigrationScreen freshStart={showFreshStart} />}
+          {!shouldShowAppLock && cloudMode === 'error' && (
+            <View style={styles.loadingContainer}>
+              <Text variant="headlineSmall" style={styles.loadingTitle}>Family chart unavailable</Text>
+              <Text style={styles.loadingText}>{cloudError || 'Check your connection and retry.'}</Text>
+              <Button icon="refresh" mode="contained" onPress={retryCloudSync}>Retry</Button>
+              <Button icon="logout" onPress={signOutUser}>Sign out</Button>
+              <DogfoodVersion />
+            </View>
+          )}
+          {!shouldShowAppLock && (cloudMode === 'local' || cloudMode === 'cached' || (cloudMode === 'ready' && !shouldShowMigration)) && (
             <NavigationContainer>
               <Stack.Navigator
                 screenOptions={{

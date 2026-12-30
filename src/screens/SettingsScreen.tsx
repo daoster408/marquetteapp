@@ -1,13 +1,14 @@
 import React, { useState, useEffect } from 'react';
-import { View, StyleSheet, ScrollView, Linking, Alert, Platform, Modal } from 'react-native';
+import { View, StyleSheet, ScrollView, Linking, Alert, Platform, Modal, Share } from 'react-native';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { Text, Card, Switch, Divider, List, Button, Portal, Dialog } from 'react-native-paper';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { useCycleStore } from '../store';
 import { COLORS, STRINGS } from '../constants';
+import { DogfoodVersion } from '../components/DogfoodVersion';
 import { importCyclesFromUserCSV } from '../utils/importData'; 
 import { exportCyclesToCSV } from '../utils/exportData'; 
-import { exportBackupData, importBackupFromUserFile } from '../utils/backupData';
+import { exportBackupData, importBackupFromUserFile, pickBackup } from '../utils/backupData';
 import { registerForPushNotificationsAsync, scheduleDailyReminder, cancelAllNotifications } from '../utils/notifications';
 import Constants from 'expo-constants'; 
 
@@ -20,6 +21,8 @@ export default function SettingsScreen({ navigation }: Props) {
     activeCoupleId,
     cloudMode,
     cloudUser,
+    cycles,
+    stageFreshStart,
     createSpouseInviteCode,
     deleteCloudWorkspace,
     isCurrentUserOwner,
@@ -56,6 +59,22 @@ export default function SettingsScreen({ navigation }: Props) {
   const cloudReady = cloudMode === 'ready' && !!activeCoupleId;
   const isOwner = isCurrentUserOwner();
   const activeMembers = members.filter(member => !member.removedAt);
+  const canStartFresh = cloudReady && isOwner && activeMembers.length === 1 &&
+    cycles.length === 1 && !cycles[0].isComplete;
+
+  const chooseFreshStart = async () => {
+    if (!canStartFresh || !cloudUser || !activeCoupleId) return;
+    const backup = await pickBackup().catch(() => {
+      Alert.alert('Cannot read backup', 'Choose a valid Fidelis JSON backup.');
+      return null;
+    });
+    if (!backup) return;
+    try {
+      stageFreshStart({ uid: cloudUser.uid, coupleId: activeCoupleId, previous: cycles[0], backup });
+    } catch (error) {
+      Alert.alert('Cannot start fresh', error instanceof Error ? error.message : 'Check your backup and connection.');
+    }
+  };
 
   const handleNotificationToggle = async (value: boolean) => {
     if (value) {
@@ -225,6 +244,7 @@ Please describe the bug or feedback below:\n\n`;
             <Button
               mode="contained"
               onPress={() => setShowMockDataDialog(true)}
+              disabled={cloudMode !== 'local'}
               style={styles.devButton}
             >
               Load 7 Mock Cycles
@@ -236,6 +256,7 @@ Please describe the bug or feedback below:\n\n`;
             <Button
               mode="contained"
               onPress={handleImportCSV} // Now triggers the dialog
+              disabled={cloudMode === 'cached'}
               style={styles.devButton}
             >
               Import Cycles from CSV
@@ -272,9 +293,21 @@ Please describe the bug or feedback below:\n\n`;
                 </Button>
 
                 {latestInviteCode && (
-                  <Text selectable variant="bodyMedium" style={styles.inviteCode}>
-                    {latestInviteCode}
-                  </Text>
+                  <>
+                    <Text selectable variant="bodyMedium" style={styles.inviteCode}>
+                      {latestInviteCode}
+                    </Text>
+                    <Button
+                      mode="outlined"
+                      icon="share-variant"
+                      onPress={() => Share.share({ message: latestInviteCode }).catch(() => {
+                        Alert.alert('Unable to share invite', 'Select and copy the full code instead.');
+                      })}
+                      style={styles.actionButton}
+                    >
+                      Share Invite
+                    </Button>
+                  </>
                 )}
 
                 <Divider style={styles.divider} />
@@ -534,6 +567,7 @@ Please describe the bug or feedback below:\n\n`;
           <Text variant="bodyMedium" style={styles.aboutText}>
             {STRINGS.appName}
           </Text>
+          <DogfoodVersion />
 
           <Text variant="bodySmall" style={styles.disclaimer}>
             {STRINGS.disclaimer}
@@ -605,6 +639,7 @@ Please describe the bug or feedback below:\n\n`;
           <Button
             mode="outlined"
             onPress={() => setShowBackupImportDialog(true)}
+            disabled={cloudMode === 'cached'}
             style={styles.actionButton}
             icon="restore"
           >
@@ -612,23 +647,27 @@ Please describe the bug or feedback below:\n\n`;
           </Button>
 
           <Text variant="bodySmall" style={styles.resetWarning}>
-            Importing a backup replaces all current cycle history and settings.
+            {cloudMode === 'cached' ? 'Reconnect before importing a backup.' : cloudReady ? 'The owner can add missing history from a matching backup. Conflicting entries block the import.' : 'Importing a backup replaces local cycle history and settings.'}
           </Text>
 
-          <Divider style={styles.divider} />
-
-          <Button
-            mode="outlined"
-            onPress={() => setShowResetDialog(true)}
-            style={styles.resetButton}
-            textColor={COLORS.warning}
-          >
-            Reset All Data
-          </Button>
-
-          <Text variant="bodySmall" style={styles.resetWarning}>
-            This will permanently delete all your cycle history and settings.
-          </Text>
+          {(canStartFresh || cloudMode === 'local') && (
+            <>
+              <Divider style={styles.divider} />
+              <Button
+                mode="outlined"
+                icon={canStartFresh ? 'backup-restore' : 'delete-outline'}
+                onPress={canStartFresh ? chooseFreshStart : () => setShowResetDialog(true)}
+                style={styles.resetButton}
+                textColor={COLORS.warning}
+              >
+                {canStartFresh ? 'Start Fresh from Backup' : 'Reset All Data'}
+              </Button>
+              <Text variant="bodySmall" style={styles.resetWarning}>
+                {canStartFresh ? 'Review a backup before replacing the only cycle in this family chart.'
+                  : 'This will permanently delete all your cycle history and settings.'}
+              </Text>
+            </>
+          )}
         </Card.Content>
       </Card>
 
@@ -674,7 +713,7 @@ Please describe the bug or feedback below:\n\n`;
           <Dialog.Title>Import Cycles from CSV?</Dialog.Title>
           <Dialog.Content>
             <Text variant="bodyMedium">
-              This will permanently delete all your current cycle history, logs, and settings, and replace it with data from the selected CSV file. This action cannot be undone. Ensure your CSV file is correctly formatted.
+              {cloudReady ? 'The CSV will be staged for confirmation. Your family chart must be empty; existing cloud data will not be replaced.' : 'This replaces local cycle history with the selected CSV. Export a backup first.'}
             </Text>
           </Dialog.Content>
           <Dialog.Actions>
@@ -692,7 +731,7 @@ Please describe the bug or feedback below:\n\n`;
           <Dialog.Title>Import Backup?</Dialog.Title>
           <Dialog.Content>
             <Text variant="bodyMedium">
-              This will replace all current cycle history, logs, and settings with the selected backup file. This action cannot be undone.
+              {cloudReady ? 'Review the backup before uploading. Existing entries must match, and no cycles will be deleted.' : 'This replaces local cycle history and settings with the selected backup. Export a backup first.'}
             </Text>
           </Dialog.Content>
           <Dialog.Actions>
@@ -816,6 +855,7 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   inviteCode: {
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     marginTop: 8,
     padding: 12,
     borderRadius: 8,

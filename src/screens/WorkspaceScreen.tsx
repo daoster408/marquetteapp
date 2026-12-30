@@ -64,8 +64,15 @@ export default function WorkspaceScreen() {
             mode="outlined"
             label="Invite Code"
             value={inviteCode}
-            onChangeText={setInviteCode}
-            autoCapitalize="characters"
+            onChangeText={value => {
+              setInviteCode(value);
+              if (cloudError) clearCloudError();
+            }}
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
+            autoComplete="off"
+            editable={!isSubmitting}
             style={styles.input}
           />
           <Button

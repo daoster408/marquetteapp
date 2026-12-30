@@ -1,6 +1,6 @@
 import { Alert } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { useCycleStore } from '../store';
 import { Cycle, DayLog, MonitorReading } from '../types';
 import { generateId, getCycleDay } from './marquetteAlgorithm';
@@ -113,7 +113,6 @@ export const importCyclesFromUserCSV = async () => {
     });
 
     if (result.canceled) {
-      console.log('Document picking cancelled');
       return;
     }
 
@@ -125,7 +124,9 @@ export const importCyclesFromUserCSV = async () => {
 
     Alert.alert(
       'Import CSV Data',
-      'This will erase all existing data and import cycles from the selected CSV file. Are you sure?',
+      useCycleStore.getState().cloudConfigured
+        ? 'Stage this CSV for upload to an empty family chart? Existing cloud data will not be replaced.'
+        : 'Replace local cycle history with this CSV? Export a backup first.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -133,9 +134,10 @@ export const importCyclesFromUserCSV = async () => {
           onPress: () => {
             try {
               importCyclesFromCSV(csvContent);
-              Alert.alert('Success', 'CSV data imported!');
+              Alert.alert('CSV Import', useCycleStore.getState().cloudMode === 'ready'
+                ? 'CSV ready for upload confirmation. Nothing has been uploaded yet.'
+                : 'CSV data imported.');
             } catch (error: any) {
-              console.error('Error processing CSV content:', error);
               Alert.alert('Error', `Failed to import CSV data. Details: ${error.message || error}`);
             }
           },
@@ -144,7 +146,6 @@ export const importCyclesFromUserCSV = async () => {
     );
 
   } catch (error: any) {
-    console.error('Error picking or reading CSV:', error);
     Alert.alert('Error', `Failed to pick or read CSV file. Details: ${error.message || error}`);
   }
 };

@@ -92,6 +92,39 @@
 - [x] Device-test two-account/two-phone join and shared sync with exported backup in hand
 - [ ] Device-test explicit local-to-cloud migration on a fresh dogfood workspace
 
+### Reliability Revisit - November 13, 2026
+- [x] Wait for actual local-store hydration before initializing cloud sync
+- [x] Preserve Auth sessions on profile/allowlist/network lookup failure; keep chart access blocked
+- [x] Add retryable auth/sync error state and ignore stale subscription callbacks
+- [x] Block chart mutations while sync is unavailable; surface failed cloud writes
+- [x] Distinguish cloud cache from local migration candidates
+- [x] Stage/persist JSON and CSV imports without replacing live cloud chart data
+- [x] Reject imports into non-empty families and transactionally check migration targets
+- [x] Add mocked repository/store regression tests for these failure paths
+- [ ] Re-verify both current phones: Google sign-in, restart, app lock, two-way edits, offline/reconnect
+- [ ] Verify staged import/cancel/restart on a synthetic empty family
+- [ ] Run Firestore rules emulator tests (unit mocks are not rules verification)
+- [ ] Verify installed native build/runtime before deciding OTA versus a new Play release
+
+No update or Firebase change was published by this reliability pass. Earlier device checkmarks above are historical, not acceptance of these changes.
+
+### Local-first Dogfood - December 29, 2026
+- [x] Restore the verified account's cached chart under device lock while reconnecting.
+- [x] Add an offline cold-start guard and test a React Native Firebase session with simulated network loss.
+- [ ] Retest airplane-mode launch on updated Dogfood. Build 7 and the first OTA attempt still showed login. Verify the running update ID in Settings > About before testing. Confirm automatic reconnect, then repeat after explicit sign-out on a test account and check that no chart opens.
+- [ ] Verify cold-start timing and storage retry on Android. A simulated hung read and late completion are covered by Jest.
+- [x] Persist scoped edits and retry transient failures after verified snapshots.
+- [x] Merge independent daily changes transactionally; commit cycle rollover together.
+- [x] Preview matching owner JSON extensions; reject conflicting or missing history.
+- [x] Separate owner-only Start Fresh review for one unrelated open test cycle, with transaction and server readback.
+- [x] Test cancellation, sign-out, pending edits, stale data, invite and membership changes, duplicate submit and verification failure.
+- [x] Run open-cycle replacement rules test on demo Firestore; verify Android Dogfood OTA 0.9.1 / f797c984 against the exported bundle.
+- [ ] Publish updated open-cycle deletion rule separately; verify the installed Dogfood update, review counts, confirm once and compare history before daily use.
+- [x] Test simulated restart, two-phone changes, account isolation and stale import review.
+- [ ] Run the two-Android acceptance test in CLOUD_SYNC_PLAN.md using a spare phone and synthetic data.
+- [ ] Verify rules in the emulator and test hard-conflict recovery before daily use.
+- [ ] Keep stable history separate until review and two-phone acceptance pass.
+
 ### Build & Deployment
 - [x] Set up EAS Build
 - [x] Create standalone Android APK (preview build)

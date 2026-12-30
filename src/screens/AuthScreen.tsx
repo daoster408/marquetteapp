@@ -10,6 +10,7 @@ import { Button, Card, HelperText, Text, TextInput } from 'react-native-paper';
 import { useCycleStore } from '../store';
 import { COLORS, STRINGS } from '../constants';
 import { getGoogleAuthConfig } from '../services/cloudSync/firebase';
+import { DogfoodVersion } from '../components/DogfoodVersion';
 
 export default function AuthScreen() {
   const {
@@ -112,6 +113,7 @@ export default function AuthScreen() {
           )}
         </Card.Content>
       </Card>
+      <DogfoodVersion />
     </View>
   );
 }

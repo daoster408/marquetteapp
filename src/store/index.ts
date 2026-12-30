@@ -23,8 +23,9 @@ import {
 import { getCyclePeakDay, normalizeCycleData, sortCycleDays } from '../utils/cycleData';
 import { generateMockCycles } from '../utils/mockData';
 import { parseCSVData } from '../utils/importData';
-import { canUploadMigration, createMigrationSnapshot } from '../services/cloudSync/migration';
-import { CloudRepository, getActiveMember, GoogleCredentials, isOwner } from '../services/cloudSync/repository';
+import { canUploadMigration, createMigrationSnapshot, FreshStartReview, reviewExtension, sameCycle, validateFreshStart } from '../services/cloudSync/migration';
+import { CloudRepository, getActiveMember, GoogleCredentials, isOwner, SessionReadError } from '../services/cloudSync/repository';
+import { ChartEdit, ChartScope, isTransient, matchesScope, overlayEdits, PendingEdit } from '../services/cloudSync/edits';
 
 const defaultSettings: AppSettings = {
   conservativeMode: false,
@@ -38,6 +39,15 @@ let workspaceUnsubscribe: (() => void) | null = null;
 let cloudRepository: CloudRepository | null = null;
 let authRestoreTimeout: ReturnType<typeof setTimeout> | null = null;
 let workspaceSyncTimeout: ReturnType<typeof setTimeout> | null = null;
+let sessionGeneration = 0;
+let workspaceGeneration = 0;
+
+function stopWorkspaceSubscription() {
+  workspaceGeneration++;
+  workspaceUnsubscribe?.();
+  workspaceUnsubscribe = null;
+  if (workspaceSyncTimeout) clearTimeout(workspaceSyncTimeout);
+}
 
 function getCloudRepository(): CloudRepository {
   if (!cloudRepository) {
@@ -86,11 +96,18 @@ interface CycleState {
   cloudError: string | null;
   latestInviteCode: string | null;
   pendingLocalMigration: MigrationSnapshot | null;
+  pendingMigrationCoupleId: string | null;
+  extensionOwnerUid: string | null;
+  cycleDataSource: 'local' | 'cloud';
+  cachedScope: ChartScope | null;
+  pendingEdits: PendingEdit[];
+  syncDeviceId: string;
   migrationDismissedCoupleIds: string[];
   migrationCompletedCoupleIds: string[];
 
   // Cloud actions
   initializeCloudSync: () => void;
+  retryCloudSync: () => void;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   signUpWithEmail: (email: string, password: string, displayName?: string) => Promise<void>;
   signInWithGoogle: (credentials: GoogleCredentials) => Promise<void>;
@@ -122,12 +139,45 @@ interface CycleState {
   getTodaysLog: () => DayLog | null;
 
   // Reset/import
+  freshStartReview: FreshStartReview | null;
+  freshStartBusy: boolean;
+  stageFreshStart: (review: FreshStartReview) => void;
+  cancelFreshStart: () => void;
+  confirmFreshStart: () => Promise<boolean | null>;
   resetAllData: () => void;
   restoreBackupData: (backup: Pick<CycleState, 'cycles' | 'currentCycleId' | 'settings'>) => void;
 
   // Developer actions
   loadMockCycles: () => void;
   importCyclesFromCSV: (csvContent: string) => void;
+}
+
+function checkFreshStart(state: CycleState, { uid, coupleId, previous }: FreshStartReview) {
+  if (state.cloudMode !== 'ready' || state.cloudUser?.uid !== uid || state.activeCoupleId !== coupleId ||
+      !matchesScope(state.cachedScope, uid, coupleId) || !isOwner(state.members, uid) ||
+      state.members.some(member => !member.removedAt && member.uid !== uid) ||
+      state.cycles.length !== 1 || !sameCycle(previous, state.cycles[0])) {
+    throw new Error('Start Fresh requires an online owner, no other active members and one unchanged test cycle.');
+  }
+  if (state.pendingEdits.some(item => matchesScope(item, uid, coupleId))) {
+    throw new Error('Wait for pending changes to sync before starting fresh.');
+  }
+}
+
+// Bound the read itself, not rehydrate(): a late native result must never
+// hydrate stale data over a successful retry.
+async function readSavedState(key: string): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      AsyncStorage.getItem(key),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Device storage timed out.')), 10000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export const useCycleStore = create<CycleState>()(
@@ -137,46 +187,102 @@ export const useCycleStore = create<CycleState>()(
         set({ cloudError: getErrorMessage(error) });
       };
 
-      const getCloudContext = () => {
+      const canEditChart = () => {
         const state = get();
-        if (!state.cloudUser || !state.activeCoupleId || state.cloudMode !== 'ready') {
-          return null;
+        if (state.freshStartBusy) return false;
+        if (state.cloudMode === 'local' && !state.cloudConfigured) return true;
+        if ((state.cloudMode === 'ready' || state.cloudMode === 'cached') &&
+            matchesScope(state.cachedScope, state.cloudUser?.uid, state.activeCoupleId)) return true;
+        set({ cloudError: 'Your chart is not ready to save changes. Retry the connection first.' });
+        return false;
+      };
+
+      let retryTimer: ReturnType<typeof setTimeout> | undefined;
+      let inFlight: PendingEdit | null = null;
+      const saving = new Set<string>();
+
+      const reconnect = () => {
+        stopWorkspaceSubscription();
+        clearTimeout(retryTimer);
+        set({ cloudMode: 'cached', cloudError: null });
+        retryTimer = setTimeout(() => get().retryCloudSync(), 15000);
+      };
+
+      const connectionFailed = (error: Error) => {
+        const state = get();
+        if (isTransient(error) && matchesScope(state.cachedScope, state.cloudUser?.uid, state.activeCoupleId)) {
+          reconnect();
+          return;
         }
-        return { user: state.cloudUser, coupleId: state.activeCoupleId };
+        stopWorkspaceSubscription();
+        clearTimeout(retryTimer);
+        set({
+          cloudMode: 'error',
+          cloudError: getErrorMessage(error),
+          ...(error instanceof SessionReadError
+            ? { cloudUser: null, activeCoupleId: null, members: [], latestInviteCode: null }
+            : { cachedScope: null }),
+        });
       };
 
-      const saveCycleToCloud = (cycle: Cycle) => {
-        const context = getCloudContext();
-        if (!context) return;
-
-        getCloudRepository()
-          .saveCycle(context.coupleId, context.user, normalizeCycleData(cycle))
-          .catch(setCloudError);
+      const flush = async (): Promise<void> => {
+        const { cloudMode, cloudUser, activeCoupleId, pendingEdits } = get();
+        if (inFlight || cloudMode !== 'ready') return;
+        const next = pendingEdits.find(item => matchesScope(item, cloudUser?.uid, activeCoupleId));
+        if (!next || saving.has(next.id)) return;
+        const generation = workspaceGeneration;
+        inFlight = next;
+        try {
+          await getCloudRepository().commitEdit(next);
+          set(state => ({ pendingEdits: state.pendingEdits.filter(item => item.id !== next.id) }));
+        } catch (error) {
+          if (generation === workspaceGeneration) {
+            connectionFailed(isTransient(error) ? error as Error :
+              new Error('A change could not be saved. It remains on this device. Check family access and retry.'));
+          }
+        } finally {
+          inFlight = null;
+          void flush();
+        }
       };
 
-      const deleteCycleFromCloud = (cycleId: string) => {
-        const context = getCloudContext();
-        if (!context) return;
-
-        getCloudRepository()
-          .deleteCycle(context.coupleId, cycleId)
-          .catch(setCloudError);
+      const record = (patch: Partial<CycleState>, edit: ChartEdit) => {
+        const { cachedScope, cloudMode, syncDeviceId, pendingEdits } = get();
+        if (cloudMode === 'local' || !cachedScope) {
+          set(patch);
+          return;
+        }
+        const change = { ...cachedScope, deviceId: syncDeviceId, id: generateId(), edit };
+        // Keep the optimistic chart and its replay operation in one storage write.
+        saving.add(change.id);
+        const persisted = set({ ...patch, pendingEdits: [...pendingEdits, change] });
+        void Promise.resolve(persisted).then(() => {
+          saving.delete(change.id);
+          void flush();
+        }, () => {
+          saving.delete(change.id);
+          connectionFailed(new Error('Device storage failed. Do not close the app. Free space and retry.'));
+        });
       };
 
       const subscribeToWorkspace = (coupleId: string) => {
-        workspaceUnsubscribe?.();
-        workspaceSyncTimeout && clearTimeout(workspaceSyncTimeout);
+        stopWorkspaceSubscription();
+        const generation = workspaceGeneration;
 
         workspaceUnsubscribe = getCloudRepository().subscribeToWorkspace(
           coupleId,
           data => {
+            if (generation !== workspaceGeneration) return;
             workspaceSyncTimeout && clearTimeout(workspaceSyncTimeout);
             const activeMember = getActiveMember(data.members, get().cloudUser?.uid);
             const localSettings = get().settings;
 
-            if (!data.couple || data.couple.deletedAt || !activeMember) {
+            if (!data.couple || data.couple.id !== coupleId || data.couple.deletedAt || !activeMember) {
+              stopWorkspaceSubscription();
               set({
                 cloudMode: 'workspace-required',
+                freshStartReview: null,
+                cachedScope: null,
                 activeCoupleId: null,
                 members: data.members,
                 cycles: [],
@@ -185,37 +291,47 @@ export const useCycleStore = create<CycleState>()(
               return;
             }
 
+            const uid = activeMember.uid;
+            const pending = get().pendingEdits.filter(item => matchesScope(item, uid, coupleId));
+            const chart = overlayEdits(data.cycles, data.settings, pending);
+            clearTimeout(retryTimer);
             set({
               cloudMode: 'ready',
+              cachedScope: { uid, coupleId },
               activeCoupleId: coupleId,
               members: data.members,
-              cycles: data.cycles,
-              currentCycleId: getCurrentCycleId(data.cycles),
+              cycles: chart.cycles,
+              cycleDataSource: 'cloud',
+              currentCycleId: getCurrentCycleId(chart.cycles),
               settings: {
                 ...localSettings,
-                conservativeMode: data.settings.conservativeMode,
-                intention: data.settings.intention,
+                ...chart.settings,
               },
               pendingLocalMigration:
-                get().migrationDismissedCoupleIds.includes(coupleId) ||
-                get().migrationCompletedCoupleIds.includes(coupleId)
+                (!get().pendingMigrationCoupleId || get().pendingMigrationCoupleId === coupleId) &&
+                (get().migrationDismissedCoupleIds.includes(coupleId) ||
+                get().migrationCompletedCoupleIds.includes(coupleId))
                   ? null
                   : get().pendingLocalMigration,
               cloudError: null,
             });
+            void flush();
           },
           error => {
-            workspaceSyncTimeout && clearTimeout(workspaceSyncTimeout);
-            set({ cloudMode: 'error', cloudError: getErrorMessage(error) });
+            if (generation !== workspaceGeneration) return;
+            connectionFailed(error);
           }
         );
 
         workspaceSyncTimeout = setTimeout(() => {
           const state = get();
-          if (state.cloudMode === 'syncing' && state.activeCoupleId === coupleId) {
+          if (generation === workspaceGeneration && state.cloudMode === 'cached' && state.activeCoupleId === coupleId) {
+            reconnect();
+          } else if (generation === workspaceGeneration && state.cloudMode === 'syncing' && state.activeCoupleId === coupleId) {
+            stopWorkspaceSubscription();
             set({
               cloudMode: 'error',
-              cloudError: 'Cloud sync is taking too long. Check your connection and reopen the app.',
+              cloudError: 'Cloud sync is taking too long. Check your connection and retry.',
             });
           }
         }, 20000);
@@ -233,11 +349,22 @@ export const useCycleStore = create<CycleState>()(
         members: [],
         cloudError: null,
         latestInviteCode: null,
+        freshStartReview: null,
+        freshStartBusy: false,
         pendingLocalMigration: null,
+        pendingMigrationCoupleId: null,
+        extensionOwnerUid: null,
+        cycleDataSource: 'local',
+        cachedScope: null,
+        pendingEdits: [],
+        syncDeviceId: generateId(),
         migrationDismissedCoupleIds: [],
         migrationCompletedCoupleIds: [],
 
         initializeCloudSync: () => {
+          if (authUnsubscribe) return;
+          clearTimeout(retryTimer);
+          const generation = ++sessionGeneration;
           let repository: CloudRepository;
           try {
             repository = getCloudRepository();
@@ -245,7 +372,7 @@ export const useCycleStore = create<CycleState>()(
             set({
               cloudConfigured: false,
               googleSignInConfigured: false,
-              cloudMode: 'local',
+              cloudMode: 'error',
               cloudError: getErrorMessage(error),
             });
             return;
@@ -253,53 +380,76 @@ export const useCycleStore = create<CycleState>()(
 
           const cloudConfigured = repository.isConfigured();
           const googleSignInConfigured = repository.isGoogleSignInConfigured();
-          const migrationSnapshot = createMigrationSnapshot(
+          const migrationSnapshot = get().cycleDataSource === 'local' ? createMigrationSnapshot(
             get().cycles,
             get().currentCycleId,
             get().settings
-          );
+          ) : get().pendingLocalMigration;
 
           set({
             cloudConfigured,
             googleSignInConfigured,
             pendingLocalMigration: migrationSnapshot,
-            cloudMode: cloudConfigured ? 'restoring-auth' : 'local',
+            cloudMode: cloudConfigured ? (get().cloudMode === 'cached' ? 'cached' : 'restoring-auth') : 'local',
           });
 
-          if (!cloudConfigured || authUnsubscribe) return;
-          authRestoreTimeout && clearTimeout(authRestoreTimeout);
-          authRestoreTimeout = setTimeout(() => {
-            if (get().cloudMode === 'restoring-auth') {
-              set({
-                cloudMode: 'signed-out',
-                cloudError: 'Sign-in restore is taking too long. Sign in again to continue.',
-              });
+          if (!cloudConfigured) {
+            if (get().cycleDataSource === 'cloud') {
+              set({ cloudMode: 'error', cloudError: 'Cloud configuration is missing. Your saved chart has not been changed.' });
             }
-          }, 15000);
+            return;
+          }
+          const startAuthRestoreTimer = () => {
+            if (authRestoreTimeout) clearTimeout(authRestoreTimeout);
+            authRestoreTimeout = setTimeout(() => {
+              if (generation !== sessionGeneration) return;
+              if (get().cloudMode === 'cached') {
+                reconnect();
+              } else if (get().cloudMode === 'restoring-auth') {
+                set({
+                  cloudMode: 'error',
+                  cloudError: 'Your session could not be restored yet. Check your connection and retry.',
+                });
+              }
+            }, 15000);
+          };
+          startAuthRestoreTimer();
 
           try {
             authUnsubscribe = repository.subscribeToAuth(
               user => {
+                if (generation !== sessionGeneration) return;
                 authRestoreTimeout && clearTimeout(authRestoreTimeout);
-                workspaceUnsubscribe?.();
-                workspaceUnsubscribe = null;
+                clearTimeout(retryTimer);
+                stopWorkspaceSubscription();
 
                 if (!user) {
+                  const lostSession = !!get().cachedScope;
                   set({
                     cloudUser: null,
+                    cachedScope: null,
                     activeCoupleId: null,
                     members: [],
                     cloudMode: 'signed-out',
+                    freshStartReview: null,
+                    cloudError: lostSession ? 'Firebase could not restore your session. Sign in again while connected.' : null,
                     latestInviteCode: null,
+                    ...(get().cycleDataSource === 'cloud' ? { cycles: [], currentCycleId: null } : {}),
                   });
                   return;
                 }
 
+                const cached = matchesScope(get().cachedScope, user.uid, user.activeCoupleId);
                 set({
                   cloudUser: user,
+                  freshStartReview: cached ? get().freshStartReview : null,
+                  cachedScope: cached ? get().cachedScope : null,
+                  members: [],
+                  latestInviteCode: null,
                   activeCoupleId: user.activeCoupleId || null,
-                  cloudMode: user.activeCoupleId ? 'syncing' : 'workspace-required',
+                  cloudMode: cached ? 'cached' : user.activeCoupleId ? 'syncing' : 'workspace-required',
                   cloudError: null,
+                  ...(!cached && get().cycleDataSource === 'cloud' ? { cycles: [], currentCycleId: null } : {}),
                 });
 
                 if (user.activeCoupleId) {
@@ -307,17 +457,39 @@ export const useCycleStore = create<CycleState>()(
                 }
               },
               error => {
+                if (generation !== sessionGeneration) return;
                 authRestoreTimeout && clearTimeout(authRestoreTimeout);
-                set({ cloudError: getErrorMessage(error), cloudMode: 'signed-out' });
-              }
+                connectionFailed(error);
+              },
+              uid => {
+                if (generation !== sessionGeneration) return;
+                stopWorkspaceSubscription();
+                const scope = get().cachedScope;
+                if (scope && scope.uid === uid && get().cycleDataSource === 'cloud') {
+                  set({ cloudMode: 'cached', cloudUser: { uid }, activeCoupleId: scope.coupleId, cloudError: null });
+                } else {
+                  set({ cloudMode: 'restoring-auth', cachedScope: null, cloudUser: null, activeCoupleId: null, cloudError: null });
+                }
+                startAuthRestoreTimer();
+              },
+              get().cycleDataSource === 'cloud' ? get().cachedScope?.uid : undefined
             );
           } catch (error) {
             authRestoreTimeout && clearTimeout(authRestoreTimeout);
             set({
-              cloudMode: 'local',
+              cloudMode: 'error',
               cloudError: getErrorMessage(error),
             });
           }
+        },
+
+        retryCloudSync: () => {
+          sessionGeneration++;
+          authUnsubscribe?.();
+          authUnsubscribe = null;
+          if (authRestoreTimeout) clearTimeout(authRestoreTimeout);
+          stopWorkspaceSubscription();
+          get().initializeCloudSync();
         },
 
         signInWithEmail: async (email, password) => {
@@ -349,16 +521,23 @@ export const useCycleStore = create<CycleState>()(
 
         signOutUser: async () => {
           try {
-            workspaceUnsubscribe?.();
-            workspaceUnsubscribe = null;
             await getCloudRepository().signOut();
+            sessionGeneration++;
+            authUnsubscribe?.();
+            authUnsubscribe = null;
+            if (authRestoreTimeout) clearTimeout(authRestoreTimeout);
+            stopWorkspaceSubscription();
             set({
               cloudUser: null,
+              cachedScope: null,
               activeCoupleId: null,
               members: [],
               cloudMode: get().cloudConfigured ? 'signed-out' : 'local',
+              freshStartReview: null,
               latestInviteCode: null,
+              ...(get().cycleDataSource === 'cloud' ? { cycles: [], currentCycleId: null } : {}),
             });
+            get().initializeCloudSync();
           } catch (error) {
             setCloudError(error);
           }
@@ -385,18 +564,32 @@ export const useCycleStore = create<CycleState>()(
 
         uploadLocalDataToCloud: async () => {
           const { activeCoupleId, cloudUser, pendingLocalMigration, cycles, migrationCompletedCoupleIds } = get();
-          if (!activeCoupleId || !cloudUser) return;
+          if (!activeCoupleId || !cloudUser || get().cloudMode !== 'ready') return;
+          if (get().pendingMigrationCoupleId && get().pendingMigrationCoupleId !== activeCoupleId) return;
+          const generation = sessionGeneration;
 
-          const permission = canUploadMigration(pendingLocalMigration, cycles);
+          if (get().pendingEdits.some(item => matchesScope(item, cloudUser.uid, activeCoupleId))) {
+            set({ cloudError: 'Wait for pending changes to sync before uploading.' });
+            return;
+          }
+          const extension = get().extensionOwnerUid !== null;
+          if (extension && (get().extensionOwnerUid !== cloudUser.uid || !get().isCurrentUserOwner() || !cycles.length)) {
+            set({ cloudError: 'Only the original owner can confirm this import into the existing chart.' });
+            return;
+          }
+          const permission = canUploadMigration(pendingLocalMigration, extension ? [] : cycles);
           if (!permission.allowed || !pendingLocalMigration) {
             set({ cloudError: permission.reason || 'Migration is not available.' });
             return;
           }
 
           try {
-            await getCloudRepository().uploadMigration(activeCoupleId, cloudUser, pendingLocalMigration);
+            await getCloudRepository().uploadMigration(activeCoupleId, cloudUser, pendingLocalMigration, extension ? cycles : []);
+            if (generation !== sessionGeneration) return;
             set({
               pendingLocalMigration: null,
+              pendingMigrationCoupleId: null,
+              extensionOwnerUid: null,
               migrationCompletedCoupleIds: [...new Set([...migrationCompletedCoupleIds, activeCoupleId])],
               cloudError: null,
             });
@@ -409,6 +602,8 @@ export const useCycleStore = create<CycleState>()(
           const { activeCoupleId, migrationDismissedCoupleIds } = get();
           set({
             pendingLocalMigration: null,
+            pendingMigrationCoupleId: null,
+            extensionOwnerUid: null,
             migrationDismissedCoupleIds: activeCoupleId
               ? [...new Set([...migrationDismissedCoupleIds, activeCoupleId])]
               : migrationDismissedCoupleIds,
@@ -416,6 +611,7 @@ export const useCycleStore = create<CycleState>()(
         },
 
         createSpouseInviteCode: async () => {
+          if (get().cloudMode !== 'ready') return;
           const { activeCoupleId, cloudUser, members } = get();
           if (!activeCoupleId || !cloudUser || !isOwner(members, cloudUser.uid)) {
             set({ cloudError: 'Only family chart owners can create invite codes.' });
@@ -450,6 +646,7 @@ export const useCycleStore = create<CycleState>()(
         },
 
         removeWorkspaceMember: async memberUid => {
+          if (get().cloudMode !== 'ready') return;
           const { activeCoupleId, cloudUser, members } = get();
           if (!activeCoupleId || !cloudUser || !isOwner(members, cloudUser.uid)) {
             set({ cloudError: 'Only family chart owners can remove members.' });
@@ -464,6 +661,7 @@ export const useCycleStore = create<CycleState>()(
         },
 
         deleteCloudWorkspace: async () => {
+          if (get().cloudMode !== 'ready') return;
           const { activeCoupleId, cloudUser, members } = get();
           if (!activeCoupleId || !cloudUser || !isOwner(members, cloudUser.uid)) {
             set({ cloudError: 'Only family chart owners can delete the family chart.' });
@@ -472,8 +670,10 @@ export const useCycleStore = create<CycleState>()(
 
           try {
             await getCloudRepository().deleteWorkspace(activeCoupleId, cloudUser);
+            stopWorkspaceSubscription();
             set({
               activeCoupleId: null,
+              cachedScope: null,
               members: [],
               cycles: [],
               currentCycleId: null,
@@ -492,6 +692,7 @@ export const useCycleStore = create<CycleState>()(
         },
 
         startNewCycle: (startDate?: string) => {
+          if (!canEditChart()) return;
           const today = startDate || getTodayISO();
           const state = get();
           const currentCycle = state.currentCycleId
@@ -503,7 +704,6 @@ export const useCycleStore = create<CycleState>()(
           }
 
           let updatedCycles = [...state.cycles];
-          const cyclesToSync: Cycle[] = [];
 
           if (state.currentCycleId) {
             updatedCycles = updatedCycles.map(cycle => {
@@ -525,7 +725,6 @@ export const useCycleStore = create<CycleState>()(
                 lutealPhaseLength,
                 isComplete: true,
               };
-              cyclesToSync.push(completedCycle);
               return completedCycle;
             });
           }
@@ -536,13 +735,13 @@ export const useCycleStore = create<CycleState>()(
             days: [],
             isComplete: false,
           };
-          cyclesToSync.push(newCycle);
-
-          set({
+          record({
             cycles: [...updatedCycles, newCycle],
             currentCycleId: newCycle.id,
+          }, {
+            kind: 'add', cycle: newCycle,
+            closing: currentCycle ? { id: currentCycle.id, endDate: addDaysToISO(today, -1) } : undefined,
           });
-          cyclesToSync.forEach(saveCycleToCloud);
         },
 
         logDay: (reading, bleeding, notes) => {
@@ -550,6 +749,7 @@ export const useCycleStore = create<CycleState>()(
         },
 
         logDayForDate: (date, reading, bleeding, notes) => {
+          if (!canEditChart()) return;
           const state = get();
           if (!state.currentCycleId) return;
 
@@ -586,35 +786,30 @@ export const useCycleStore = create<CycleState>()(
           }
 
           const peakDay = findPeakDay(updatedDays) ?? undefined;
-          let updatedCycle: Cycle | null = null;
           const updatedCycles = state.cycles.map(cycle => {
             if (cycle.id !== state.currentCycleId) return cycle;
-            updatedCycle = { ...cycle, days: updatedDays, peakDay };
-            return updatedCycle;
+            return { ...cycle, days: updatedDays, peakDay };
           });
 
-          set({ cycles: updatedCycles });
-          if (updatedCycle) saveCycleToCloud(updatedCycle);
+          record({ cycles: updatedCycles }, {
+            kind: 'day', field: 'log', cycleId: currentCycle.id, day: updatedDays.find(day => day.date === date)!,
+          });
         },
 
         updateSettings: newSettings => {
-          set(state => ({
-            settings: { ...state.settings, ...newSettings },
-          }));
-
-          const context = getCloudContext();
+          const changesShared = 'conservativeMode' in newSettings || 'intention' in newSettings;
+          if (changesShared && !canEditChart()) return;
+          const settings = { ...get().settings, ...newSettings };
           const sharedSettings: Partial<SharedAppSettings> = {};
           if ('conservativeMode' in newSettings) sharedSettings.conservativeMode = newSettings.conservativeMode;
           if ('intention' in newSettings) sharedSettings.intention = newSettings.intention;
 
-          if (context && Object.keys(sharedSettings).length > 0) {
-            getCloudRepository()
-              .updateSharedSettings(context.coupleId, context.user, sharedSettings)
-              .catch(setCloudError);
-          }
+          if (changesShared) record({ settings }, { kind: 'settings', values: sharedSettings });
+          else set({ settings });
         },
 
         markMonitorReset: (date?: string) => {
+          if (!canEditChart()) return;
           const state = get();
           if (!state.currentCycleId) return;
 
@@ -640,13 +835,15 @@ export const useCycleStore = create<CycleState>()(
 
           const peakDay = findPeakDay(updatedDays) ?? undefined;
           const updatedCycle = { ...currentCycle, days: updatedDays, peakDay };
-          set({
+          record({
             cycles: state.cycles.map(cycle => cycle.id === state.currentCycleId ? updatedCycle : cycle),
+          }, {
+            kind: 'day', field: 'log', cycleId: currentCycle.id, day: updatedDays.find(day => day.date === resetDate)!,
           });
-          saveCycleToCloud(updatedCycle);
         },
 
         toggleIntercourse: date => {
+          if (!canEditChart()) return;
           const state = get();
           if (!state.currentCycleId) return;
 
@@ -669,13 +866,15 @@ export const useCycleStore = create<CycleState>()(
               ]);
 
           const updatedCycle = { ...currentCycle, days: updatedDays };
-          set({
+          record({
             cycles: state.cycles.map(cycle => cycle.id === state.currentCycleId ? updatedCycle : cycle),
+          }, {
+            kind: 'day', field: 'intercourse', cycleId: currentCycle.id, day: updatedDays.find(day => day.date === date)!,
           });
-          saveCycleToCloud(updatedCycle);
         },
 
         deleteCompletedCycle: cycleId => {
+          if (!canEditChart()) return;
           const state = get();
           const cycleToDelete = state.cycles.find(cycle => cycle.id === cycleId);
 
@@ -683,18 +882,17 @@ export const useCycleStore = create<CycleState>()(
             return;
           }
 
-          set({
+          record({
             cycles: state.cycles.filter(cycle => cycle.id !== cycleId),
-          });
-          deleteCycleFromCloud(cycleId);
+          }, { kind: 'delete', cycleId });
         },
 
         addCompletedCycle: cycle => {
+          if (!canEditChart()) return;
           const normalized = normalizeCycleData(cycle);
-          set(state => ({
-            cycles: [...state.cycles, normalized].sort((a, b) => a.startDate.localeCompare(b.startDate)),
-          }));
-          saveCycleToCloud(normalized);
+          record({
+            cycles: [...get().cycles, normalized].sort((a, b) => a.startDate.localeCompare(b.startDate)),
+          }, { kind: 'add', cycle: normalized });
         },
 
         getCurrentCycle: () => {
@@ -718,55 +916,125 @@ export const useCycleStore = create<CycleState>()(
         },
 
         resetAllData: () => {
+          if (get().cloudConfigured || get().cloudMode !== 'local') return;
           set({
             cycles: [],
             currentCycleId: null,
             settings: defaultSettings,
             pendingLocalMigration: null,
+            pendingMigrationCoupleId: null,
+            cycleDataSource: 'local',
           });
+        },
+
+        stageFreshStart: review => {
+          const state = get();
+          if (state.freshStartBusy || state.freshStartReview) throw new Error('An import is already in progress.');
+          checkFreshStart(state, review);
+          validateFreshStart(review.backup, review.previous);
+          set({ freshStartReview: review });
+        },
+
+        cancelFreshStart: () => {
+          if (!get().freshStartBusy) set({ freshStartReview: null });
+        },
+
+        confirmFreshStart: async () => {
+          const state = get();
+          const review = state.freshStartReview;
+          if (state.freshStartBusy || !review) return null;
+          set({ freshStartBusy: true });
+          try {
+            checkFreshStart(get(), review);
+            const verified = await getCloudRepository().replaceTestCycle(review);
+            if (get().freshStartReview !== review) return null;
+            return verified;
+          } finally {
+            set({ freshStartBusy: false, freshStartReview: null });
+          }
         },
 
         restoreBackupData: backup => {
           const cycles = backup.cycles.map(normalizeCycleData);
+          const state = get();
+          if (state.cloudConfigured || state.cloudMode !== 'local') {
+            if (state.cloudMode !== 'ready' || !state.activeCoupleId) {
+              throw new Error('Connect to your family chart before importing a backup.');
+            }
+            if (state.pendingEdits.some(item => matchesScope(item, state.cloudUser?.uid, state.activeCoupleId))) {
+              throw new Error('Wait for pending changes to sync before importing.');
+            }
+            if (state.cycles.length && (!state.isCurrentUserOwner() || !cycles.length)) {
+              throw new Error('This family chart already has data. Only the owner can add missing history from a backup.');
+            }
+            if (!cycles.length) throw new Error('This backup has no cycles to upload.');
+            const plan = reviewExtension(cycles, state.cycles);
+            if (!plan.writes.length) throw new Error('Your family chart already has this history.');
+            set({
+              pendingLocalMigration: createMigrationSnapshot(cycles, backup.currentCycleId, backup.settings),
+              pendingMigrationCoupleId: state.activeCoupleId,
+              extensionOwnerUid: state.cycles.length ? state.cloudUser!.uid : null,
+              migrationDismissedCoupleIds: state.migrationDismissedCoupleIds.filter(id => id !== state.activeCoupleId),
+              migrationCompletedCoupleIds: state.migrationCompletedCoupleIds.filter(id => id !== state.activeCoupleId),
+              cloudError: null,
+            });
+            return;
+          }
           set({
             cycles,
             currentCycleId: backup.currentCycleId,
-            settings: backup.settings,
+            settings: { ...backup.settings, appLockEnabled: state.settings.appLockEnabled },
             pendingLocalMigration: createMigrationSnapshot(cycles, backup.currentCycleId, backup.settings),
+            pendingMigrationCoupleId: null,
+            cycleDataSource: 'local',
           });
         },
 
         loadMockCycles: () => {
+          if (get().cloudConfigured || get().cloudMode !== 'local') return;
           const { cycles, currentCycleId } = generateMockCycles();
-          set({
-            cycles,
-            currentCycleId,
-            settings: defaultSettings,
-            pendingLocalMigration: createMigrationSnapshot(cycles, currentCycleId, defaultSettings),
-          });
+          get().restoreBackupData({ cycles, currentCycleId, settings: defaultSettings });
         },
 
         importCyclesFromCSV: csvContent => {
+          if (get().cloudConfigured && get().cycles.length) throw new Error('CSV import requires an empty family chart.');
           const { cycles, currentCycleId } = parseCSVData(csvContent);
-          set({
-            cycles,
-            currentCycleId,
-            settings: defaultSettings,
-            pendingLocalMigration: createMigrationSnapshot(cycles, currentCycleId, defaultSettings),
-          });
+          get().restoreBackupData({ cycles, currentCycleId, settings: get().settings });
         },
       };
     },
     {
       name: 'marquette-storage',
-      storage: createJSONStorage(() => AsyncStorage),
+      storage: createJSONStorage(() => ({
+        getItem: readSavedState,
+        setItem: AsyncStorage.setItem,
+        removeItem: AsyncStorage.removeItem,
+      })),
+      skipHydration: true,
       partialize: state => ({
         cycles: state.cycles,
         currentCycleId: state.currentCycleId,
         settings: state.settings,
+        cycleDataSource: state.cycleDataSource,
+        cachedScope: state.cachedScope,
+        syncDeviceId: state.syncDeviceId,
+        pendingEdits: state.pendingEdits,
+        pendingLocalMigration: state.pendingLocalMigration,
+        pendingMigrationCoupleId: state.pendingMigrationCoupleId,
+        extensionOwnerUid: state.extensionOwnerUid,
         migrationDismissedCoupleIds: state.migrationDismissedCoupleIds,
         migrationCompletedCoupleIds: state.migrationCompletedCoupleIds,
       }),
     }
   )
 );
+
+export async function initializeAppStore() {
+  if (!useCycleStore.persist.hasHydrated()) {
+    await useCycleStore.persist.rehydrate();
+  }
+  if (!useCycleStore.persist.hasHydrated()) {
+    throw new Error('Saved data could not be opened. Retry without clearing app storage.');
+  }
+  useCycleStore.getState().initializeCloudSync();
+}

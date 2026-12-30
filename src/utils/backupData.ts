@@ -149,26 +149,26 @@ export async function exportBackupData() {
   }
 }
 
+export async function pickBackup() {
+  const result = await DocumentPicker.getDocumentAsync({
+    type: 'application/json',
+    copyToCacheDirectory: true,
+  });
+  if (result.canceled) return null;
+  const uri = result.assets?.[0]?.uri;
+  if (!uri) throw new Error('No document URI found.');
+  return parseBackupContent(await FileSystem.readAsStringAsync(uri));
+}
+
 export async function importBackupFromUserFile() {
   const { restoreBackupData } = useCycleStore.getState();
-
   try {
-    const result = await DocumentPicker.getDocumentAsync({
-      type: 'application/json',
-      copyToCacheDirectory: true,
-    });
-
-    if (result.canceled) return;
-
-    const uri = result.assets?.[0]?.uri;
-    if (!uri) {
-      throw new Error('No document URI found.');
-    }
-
-    const backupContent = await FileSystem.readAsStringAsync(uri);
-    const backup = parseBackupContent(backupContent);
+    const backup = await pickBackup();
+    if (!backup) return;
     restoreBackupData(backup);
-    Alert.alert('Success', 'Backup data imported.');
+    Alert.alert('Backup', useCycleStore.getState().cloudMode === 'ready'
+      ? 'Backup ready for upload confirmation. Nothing has been uploaded yet.'
+      : 'Backup data imported.');
   } catch (error: any) {
     Alert.alert('Import Failed', `Could not import backup. Details: ${error.message || error}`);
   }

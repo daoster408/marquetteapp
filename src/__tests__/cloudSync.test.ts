@@ -1,6 +1,7 @@
 import {
   createMigrationSnapshot,
   canUploadMigration,
+  reviewExtension,
   shouldPromptForMigration,
   toSharedSettings,
 } from '../services/cloudSync/migration';
@@ -32,6 +33,38 @@ const localCycle: Cycle = {
 };
 
 describe('cloud sync migration', () => {
+  it('previews a matching history with additional days and a later cycle', () => {
+    const extended: Cycle = { ...localCycle, days: [
+      ...localCycle.days, { date: '2026-05-15', cycleDay: 15, reading: 'low' },
+    ], endDate: '2026-05-31', isComplete: true };
+    const next = { ...localCycle, id: 'next', startDate: '2026-06-01', days: [] };
+    expect(reviewExtension([extended, next], [localCycle])).toEqual({
+      addedCycles: 1, addedDays: 1, closesCycle: true, writes: [extended, next],
+    });
+    expect(reviewExtension([localCycle], [localCycle]).writes).toEqual([]);
+  });
+
+  it('blocks conflicting or missing cloud days, unrelated IDs and duplicate IDs', () => {
+    const changed = { ...localCycle, days: [{ ...localCycle.days[0], notes: 'different' }] };
+    expect(() => reviewExtension([changed], [localCycle])).toThrow('differs');
+    expect(() => reviewExtension([{ ...localCycle, days: [] }], [localCycle])).toThrow('differs');
+    expect(() => reviewExtension([{ ...localCycle, id: 'other' }], [localCycle])).toThrow('differs');
+    expect(() => reviewExtension([localCycle, localCycle], [])).toThrow('cycle IDs');
+  });
+
+  it('distinguishes backup integrity failures from a cloud conflict without disclosing entries', () => {
+    const next = { ...localCycle, id: 'next', startDate: '2026-06-01', days: [] };
+    const complete = { ...localCycle, isComplete: true, endDate: '2026-06-01' };
+    expect(() => reviewExtension([{ ...localCycle, id: 'bad/id' }], [])).toThrow('unsupported cycle ID');
+    expect(() => reviewExtension([{ ...localCycle, endDate: '2026-05-31' }], [])).toThrow('open cycle has an end date');
+    expect(() => reviewExtension([{ ...complete, endDate: '2026-04-30' }], [])).toThrow('ends before');
+    expect(() => reviewExtension([localCycle, next], [])).toThrow('still marked as open');
+    expect(() => reviewExtension([complete, { ...localCycle, id: 'second' }], [])).toThrow('same start date');
+    expect(() => reviewExtension([next, complete], [localCycle])).toThrow('overlapping cycles');
+    expect(() => reviewExtension([{ ...localCycle, days: [...localCycle.days, ...localCycle.days] }], []))
+      .toThrow('multiple entries for the same day');
+  });
+
   it('creates a migration snapshot from local cycle data', () => {
     const snapshot = createMigrationSnapshot([localCycle], 'cycle-1', settings);
 
@@ -92,13 +125,21 @@ describe('cloud sync roles', () => {
 });
 
 describe('cloud sync invite codes', () => {
-  it('formats and parses invite codes without changing the couple id case', () => {
-    const code = formatInviteCode('MixedCaseCoupleId', 'ABC123');
+  const family = 'aB12Il34mnOP56QrST78';
+  const secret = 'ABCDEFGHJKLMNPQR';
 
-    expect(parseInviteCode(code)).toEqual({
-      coupleId: 'MixedCaseCoupleId',
-      secret: 'ABC123',
-    });
+  it('formats and parses invite codes without changing the couple id case', () => {
+    const code = formatInviteCode(family, secret);
+    expect(parseInviteCode(code)).toEqual({ coupleId: family, secret });
+    expect(parseInviteCode(' ' + family + '\u200b.\n' + secret.toLowerCase() + '\u200e'))
+      .toEqual({ coupleId: family, secret });
+  });
+
+  it('rejects partial selections, extra text and characters outside the invite alphabet', () => {
+    for (const code of [family, secret, family + '.' + secret.slice(1), family + '.' + secret + '.extra',
+      family + '.' + secret.replace('B', '0'), family.replace('1', '/') + '.' + secret]) {
+      expect(() => parseInviteCode(code)).toThrow('Copy the full invite');
+    }
   });
 
   it('hashes invite secrets deterministically', async () => {

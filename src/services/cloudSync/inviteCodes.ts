@@ -31,14 +31,15 @@ export function formatInviteCode(coupleId: string, secret: string): string {
 }
 
 export function parseInviteCode(rawCode: string): { coupleId: string; secret: string } {
-  const normalized = rawCode.trim().replace(/\s+/g, '');
-  const [coupleId, secret] = normalized.split('.');
-
-  if (!coupleId || !secret || normalized.split('.').length !== 2) {
-    throw new Error('Invite code should look like COUPLEID.CODE.');
+  // Messaging apps can add invisible line breaks or direction markers.
+  // Firestore IDs are case-sensitive; never guess a look-alike character.
+  const normalized = rawCode.replace(/[\s\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069]/g, '');
+  const match = /^([a-zA-Z0-9]{20})\.([a-hj-np-zA-HJ-NP-Z2-9]{16})$/.exec(normalized);
+  if (!match) {
+    throw new Error('Copy the full invite from the original text, including the dot. Check for missing or misread characters.');
   }
 
-  return { coupleId, secret: secret.toUpperCase() };
+  return { coupleId: match[1], secret: match[2].toUpperCase() };
 }
 
 export async function hashInviteSecret(coupleId: string, secret: string): Promise<string> {

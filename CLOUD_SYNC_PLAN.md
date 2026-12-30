@@ -8,7 +8,15 @@ The goal is to let two separate phones, owned by spouses, see and edit the same 
 
 ## Current State
 
-The app is currently local-only:
+December 29, 2026: local-first changes are in Android Dogfood testing only.
+The stable phone remains the authoritative daily chart. There is no separate spouse
+history to import. Use a spare Android for testing before onboarding a spouse.
+The December behavior below supersedes the November limitations on offline edits
+and compatible JSON imports. Firestore is still the shared convergence point.
+
+The stable installed app remains local-only. The separate dogfood app now has Firebase Auth, a Firestore repository, family membership/invites, Google sign-in, and device app lock. Dogfood is not yet considered release-ready; see the reliability pass and device verification checklist below.
+
+The original local-only baseline was:
 
 - Cycle data is stored in a Zustand store persisted to `AsyncStorage`.
 - The local store owns `cycles`, `currentCycleId`, and `settings`.
@@ -18,7 +26,7 @@ The app is currently local-only:
 - Daily reminders already use local Expo notifications.
 - There is no authentication, remote database, shared workspace, cloud sync, roles, or server-side notification system.
 
-This means the current app has a simple privacy property: there is no backend copy of health data. The cloud sync version changes that, so it needs a clear identity, authorization, and data-access boundary.
+The local-only baseline has no backend copy of health data. Dogfood does store shared chart data in Firestore and needs an explicit identity, authorization, and data-access boundary.
 
 ## V1 Goal
 
@@ -779,9 +787,163 @@ Rules deny by default and enforce:
 
 ### Known Limitations / Follow-Up
 
-- Google Sign-In Firebase Console/OAuth setup is configured. Native Google Sign-In still requires a new dogfood build before device testing because the previous Play build used browser-based OAuth.
-- App Lock and native Google Sign-In require a fresh dogfood build containing `expo-local-authentication` and `@react-native-google-signin/google-signin`; existing Play/APK installs cannot receive these native modules by OTA alone.
-- Auth persistence now uses React Native AsyncStorage. Device-verify that sign-in survives app restarts and OTA reloads.
+- Google sign-in, app lock, and sign-in persistence were reported working on the owner's Play-installed dogfood build in earlier testing. Those reports are historical, not verification of the November reliability changes or of both phones.
+- Builds predating native Google Sign-In and App Lock still require a native update. Verify the installed native build/runtime before publishing any OTA; do not assume all dogfood installs contain the same modules.
+- Auth persistence uses React Native AsyncStorage. Re-verify restart and OTA behavior on both current devices.
 - User-facing "workspace" copy has been replaced with "family chart"; backend collection names and repository concepts remain stable unless a later migration justifies renaming them.
 - Firestore rules tests were not run against the emulator in this pass. Exact next step: install/run Firebase Emulator Suite, then add `@firebase/rules-unit-testing` cases for owner/member/non-member allow/deny paths using `firestore.rules`.
 - Full E2EE, photo storage, instructor sharing, complex roles, server reminders, and remote push remain deferred.
+
+## Reliability Pass - November 13, 2026
+
+Local changes on `codex/cloud-sync-v1`; no OTA, AAB, Firebase deployment, or cloud data changes are part of this pass.
+
+### Changes
+
+- Startup explicitly awaits Zustand persistence hydration, replacing the fixed 500 ms delay. Storage failure blocks initialization with a retry action, without clearing stored data.
+- Auth/profile/allowlist lookup failure preserves the Firebase Auth session. Chart access remains blocked until authorization succeeds; this is not an allowlist bypass. Client allowlist checks now require boolean `true`, matching the rules.
+- Auth restoration (including after a fresh sign-in) and initial chart sync have bounded waits and a retry screen. Old callbacks after retry/unsubscribe cannot reopen a stale chart. The chart no longer appears in sync-error mode.
+- Store chart mutations are blocked unless local-only or connected to a ready family. Failed writes stop chart access and explain that retry reloads cloud data and the failed edit must be checked/re-entered. Local device preferences are not shared.
+- Cloud cache is tagged separately from original local data, so it does not become a new migration candidate every startup. This marker cannot retroactively identify untagged old caches; an older install may still need one explicit Keep Cloud decision.
+- JSON/CSV imports into an empty family are staged separately from live cycles/settings and persisted until confirmation or dismissal. A new deliberate import reopens confirmation even after an earlier dismissal. Imports are bound to the target family; imports into non-empty families are rejected without changing chart data.
+- Local reset and mock-data controls are disabled for cloud charts. Local backup restore preserves device app-lock preference. CSV file import uses Expo's legacy file API and no longer logs caught import errors.
+- Migration rechecks server data, checks target IDs, and writes in a transaction. Cycle saves update family metadata atomically with the cycle, allowing concurrent current-client writes to invalidate the migration transaction. Existing cycle IDs are never overwritten by migration.
+
+### Verification Commands
+
+```sh
+npm test -- --runInBand --no-watchman
+npx --no-install tsc --noEmit
+APP_VARIANT=dogfood npx --no-install expo export --platform android --output-dir /private/tmp/fidelis-reliability-android
+git diff --check
+```
+
+New suites: `cloudLifecycle.test.ts` (store/session/hydration/import behavior) and `firestoreRepository.test.ts` (mocked Auth/Firestore failure, authorization, and migration paths). These are not emulator rules tests or device tests.
+
+Results: 6 Jest suites / 99 tests passed; TypeScript and diff checks passed; Android Hermes bundle export passed. The initial sandboxed export was stopped after Watchman could not write its launch configuration; the approved local rerun succeeded. Non-blocking baseline-browser-mapping age and terminal-color warnings remain. Config evaluation confirmed stable `Fidelis` / `com.daoster.app` and dogfood `Fidelis Dogfood` / `com.daoster.app.dogfood`.
+
+Files changed: `App.tsx`, `src/store/index.ts`, `src/services/cloudSync/{repository,firestoreRepository}.ts`, `src/screens/{MigrationScreen,SettingsScreen}.tsx`, `src/utils/{backupData,importData}.ts`, the two new test suites, this plan, and `CHECKLIST.md`. Existing-profile refresh no longer rewrites `activeCoupleId`, avoiding stale refreshes undoing a concurrent family selection.
+
+### November Limits (historical)
+
+- No durable offline write queue or automatic retry of failed chart edits. A failed optimistic write is not a confirmed cloud save; reload and inspect before re-entering it. Offline/reconnect and process-death behavior remain device acceptance tests.
+- Migration supports empty families only, up to 450 cycles per atomic upload. There is no merge/replace workflow for a populated family. Concurrent older clients that write different cycle IDs without an atomic family metadata update are not fully serialized by the new migration guard; use updated clients and pause edits during import.
+- The current cycle is still derived from the latest incomplete cloud cycle. Whole-cycle last-write-wins behavior and non-atomic rollover across two cycles remain follow-up work.
+- Firestore Security Rules emulator coverage remains outstanding. No rules were changed or deployed in this pass.
+
+### Before Release
+
+1. Verify current Play build/runtime and native Google sign-in/app-lock modules on each phone. Keep stable `com.daoster.app` and exported backups intact.
+2. With synthetic data, sign in, force-close/reopen, and verify no extra login or repeated migration prompt. Repeat with app lock enabled.
+3. Launch without connectivity; verify a bounded retry screen, no false logout, and recovery after reconnection. Verify a failed save cannot be followed by untracked edits.
+4. Confirm both accounts can access the same family and that an edit on either phone reaches the other after restart.
+5. On a disposable empty test family, stage/import/cancel/restart a JSON backup. Confirm no upload before confirmation, no settings/lock changes, and no overwrite when the family already has data. Do not delete a real family to test this.
+6. Verify JSON/CSV/PDF exports and local reminders on-device. Run rules emulator tests before a production merge.
+
+References: [Zustand persistence lifecycle](https://zustand.docs.pmnd.rs/reference/integrations/persisting-store-data), [Firestore transaction behavior](https://firebase.google.com/docs/firestore/manage-data/transactions).
+
+## Local-first Android dogfood - December 29, 2026
+
+- First sign-in and the first verified snapshot need a connection. Later launches can
+  show the saved family chart with a matching persisted Firebase account and the device
+  lock satisfied, while the server rechecks access. No cached access on sign-out,
+  account mismatch or confirmed denial. Revocation cannot be detected while offline.
+- Zustand saves each local change and its pending operation together in AsyncStorage.
+  Replay waits for server-backed family, membership, cycles and settings snapshots.
+  Pending operations are scoped by UID and family; sign-out hides them rather than
+  uploading them through another account. The data is not end-to-end encrypted.
+- Each write transaction reads the current cycle and applies the intended day log
+  or checkmark, preserving other days and the independent checkmark/log field.
+  Same-field edits use last committed write. Cycle rollover is one transaction.
+  The family root has one opaque last-operation receipt per installation under
+  `syncReceipts` to handle restarts after server commit but before local acknowledgement.
+- The header shows pending edits or reconnection. Transient failures retry while the
+  app runs. No Android background service: force-closing stops sync until next launch.
+  Only server-acknowledged data can be restored on a replacement phone. Sync is not
+  versioned backup; retain separate JSON exports. Hard failures (including competing
+  rollovers) halt replay pending review, not an automatic conflict-resolution UI.
+- Explicit JSON import: an owner may extend a populated family only when all existing
+  cycle IDs and days are preserved. The preview counts additions and flags closing
+  the current cycle. Recheck the reviewed history and role at commit; preserve family
+  settings. No replacement, deletion or fuzzy matching. CSV remains empty-family only.
+  A legacy cloud test cycle absent from the backup blocks extension; do not delete it
+  to bypass this. Empty-family import still requires confirmation. Pause editing on
+  older clients while importing. 450-cycle limit remains.
+
+### Start Fresh from Backup (Android Dogfood only)
+
+Published Android Dogfood OTA 0.9.1 / f797c984. The delivered bundle matched
+the local export. Jest (133 tests), TypeScript and the local demo rules test
+passed. Live rule deployment and device restore verification are separate steps.
+
+This is a separate owner action, never a fallback for a failed import. Export both
+charts privately first. Keep the stable app as the daily record until verified.
+Pause edits, sign-ins and invites on other devices, and wait for pending sync.
+Use Settings > Start Fresh from Backup only to discard a single open test cycle.
+Review the outgoing cycle and incoming counts, then cancel or select Replace Test Cycle.
+The review is memory-only and stays behind the app lock. It is not a queued edit.
+
+- Requires the online creator/owner, no other active member, no outstanding unexpired
+  invite and no pending edit for this account/family. The backup needs a different
+  set of IDs, 1-450 cycles, daily data and a valid current cycle. Invalid dates,
+  overlapping history and misplaced daily logs block the operation; no automatic repair.
+- The repository checks the account, profile, family, owner, original chart and all
+  target IDs before writing. One transaction replaces only the test cycle and touches
+  family update metadata. Membership, settings, app lock and local reminders stay intact.
+  Collection listings are not transactional; do not race an invite or an older client.
+- A server readback compares normalized cycle IDs, dates, derived fields and daily
+  logs. An inconclusive readback is not an instruction to retry. Reconnect, review
+  history and export independently before editing. No automatic rollback.
+- The local rules restrict direct deletion of open cycles to owners. The sole-member,
+  review and backup checks are client safeguards, not security rules. Members can
+  still edit charts, including completing a cycle. Publish rules separately from OTA.
+  Local test (Java 21): `npx --yes firebase-tools@14 emulators:exec --only firestore --project demo-fidelis-restore "node scripts/test-restore-rules.cjs"`.
+
+### Offline launch follow-up (December 29)
+
+Play build 7 (0.9.1) showed the sign-in form after an airplane-mode launch and
+remained there after reconnecting. Signing back in and restarting online worked.
+An isolated SDK network failure did not reproduce the session loss. Device retest
+is required; do not use real edits for acceptance testing.
+
+On a cold Dogfood launch with a previously verified chart, check the default
+Firebase JS 12 React Native session in AsyncStorage for the same UID and app.
+This depends on the SDK's storage format: rerun the native persistence test on
+SDK upgrades. No credentials are copied to Zustand. The first OTA (ID ending
+`27decd0f`) was served by EAS, but the phone still showed sign-in. Its running
+update ID was not confirmed. The Play and OTA Firebase project and API key match.
+
+Follow-up: show a matching saved session under the usual device lock before the
+network check finishes. A credential-free HEAD to the Auth host requests no cache
+and has a four-second deadline. Require a real HTTP response before starting Auth
+for a saved chart. Offline retries with a matching session run every 15 seconds.
+An unreadable session or missing/mismatched offline identity locks the chart
+and shows a retry message instead of erasing the cache. A live null user still
+signs out. Server membership verification gates uploads. Offline mode cannot
+detect a remote revocation until reconnect.
+
+Settings > About, sign-in and the retry screen show the last eight characters of
+the running Dogfood OTA ID (or bundled). Check this before airplane-mode testing.
+Zustand's initial storage read now times out after 10 seconds and allows retry;
+late results cannot overwrite a retry. This does not diagnose a native launch stall.
+
+### Two-Android acceptance test (not yet run)
+
+1. Keep the stable app and its backup untouched. Verify both dogfood build versions
+   and native modules. Use two separate approved **test** UIDs and a disposable
+   synthetic family, never a spare tester in the real family. No real backup needed.
+2. Owner creates the test chart and invite. Spare Android joins with its own test
+   account. Verify both see the same synthetic chart. Enable app lock; restart.
+3. Put the spare offline. Log a test day, wait for local persistence, force-close,
+   reopen offline and unlock. Confirm the edit is present. On the other phone edit a
+   different date. Reconnect the spare and open both apps. Confirm both dates on
+   both phones, pending cleared, and no duplicate edits after restart. Reverse roles.
+4. Test denied access, account switch, rollover, local-only reminders and JSON
+   preview/cancel with synthetic histories. Verify conflicts do not overwrite data.
+5. Only after acceptance: export a fresh stable JSON and retain an independent copy.
+   Preview once on the owner's dogfood account; stop on a conflict. Verify history
+   before switching daily use. A spouse joins the same chart, no second import.
+
+Checks: `npm test -- --runInBand --no-watchman`, `npx --no-install tsc --noEmit`,
+`APP_VARIANT=dogfood npx --no-install expo export --platform android --output-dir /private/tmp/fidelis-offline-android`,
+and `git diff --check`. Mocked tests do not replace device or security rules tests.

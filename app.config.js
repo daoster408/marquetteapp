@@ -42,6 +42,7 @@ const firebaseExtra = {
 
 module.exports = ({ config }) => ({
   ...config,
+  version: isDogfood ? '0.9.1' : config.version,
   name: isDogfood ? 'Fidelis Dogfood' : config.name,
   scheme: isDogfood ? 'com.daoster.app.dogfood' : (config.scheme || 'com.daoster.app'),
   android: {
