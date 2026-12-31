@@ -1,3 +1,4 @@
+import { ChartConflictError } from '../services/cloudSync/edits';
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { getDocFromServer as getDoc, getDocsFromServer, runTransaction, setDoc } from 'firebase/firestore';
 import { firestoreCycleRepository as repository } from '../services/cloudSync/firestoreRepository';
@@ -40,6 +41,7 @@ const snapshot = {
   settings: { conservativeMode: false, intention: 'TTA' as const, notificationsEnabled: false },
 };
 const missing = { exists: (): boolean => false };
+const present = (data: object) => ({ exists: () => true, data: () => data });
 let authChanged: (user: unknown) => Promise<void>;
 
 beforeEach(() => {
@@ -123,6 +125,47 @@ describe('repository auth lifecycle', () => {
     unsubscribe();
   });
 
+  it('does not fall through to email approval for an explicitly disabled UID', async () => {
+    (getDoc as jest.Mock).mockResolvedValueOnce(present({ enabled: false }));
+    const failed = jest.fn();
+    const stop = repository.subscribeToAuth(jest.fn(), failed);
+    await authChanged({ ...authUser, emailVerified: true });
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(getDoc).toHaveBeenCalledTimes(1);
+    expect(setDoc).not.toHaveBeenCalled();
+    stop();
+  });
+
+  it('requires verification for email fallback but not for an approved UID', async () => {
+    (getDoc as jest.Mock).mockResolvedValueOnce(missing)
+      .mockResolvedValueOnce(missing).mockResolvedValueOnce(present({ enabled: true })).mockResolvedValueOnce(missing)
+      .mockResolvedValueOnce(present({ enabled: true })).mockResolvedValueOnce(missing);
+    const changed = jest.fn();
+    const failed = jest.fn();
+    const stop = repository.subscribeToAuth(changed, failed);
+    await authChanged({ ...authUser, emailVerified: false });
+    expect(getDoc).toHaveBeenCalledTimes(1);
+    expect(failed).toHaveBeenCalledTimes(1);
+    await authChanged({ ...authUser, emailVerified: true });
+    expect(getDoc).toHaveBeenCalledWith('dogfoodAllowedEmails/' + authUser.email);
+    expect(changed).toHaveBeenCalledTimes(1);
+    await authChanged({ ...authUser, emailVerified: false });
+    expect(changed).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it.each([missing, present({ removedAt: new Date() })])('returns a former member to family selection without rewriting their profile', async member => {
+    (getDoc as jest.Mock).mockResolvedValueOnce(present({ enabled: true }))
+      .mockResolvedValueOnce(present({ activeCoupleId: 'family' })).mockResolvedValueOnce(member);
+    const changed = jest.fn();
+    const stop = repository.subscribeToAuth(changed, jest.fn());
+    await authChanged(authUser);
+    expect(getDoc).toHaveBeenCalledWith('couples/family/members/owner');
+    expect(changed).toHaveBeenCalledWith(expect.objectContaining({ activeCoupleId: null }));
+    expect((setDoc as jest.Mock).mock.calls[0][1]).not.toHaveProperty('activeCoupleId');
+    stop();
+  });
+
   it('does not repeat database checks inside email sign-in', async () => {
     await repository.signInWithEmail({ email: 'tester@example.com', password: 'test-only' });
     expect(signInWithEmailAndPassword).toHaveBeenCalledTimes(1);
@@ -132,7 +175,8 @@ describe('repository auth lifecycle', () => {
   it('does not rewrite family selection when refreshing an existing profile', async () => {
     (getDoc as jest.Mock)
       .mockResolvedValueOnce({ exists: () => true, data: () => ({ enabled: true }) })
-      .mockResolvedValueOnce({ exists: () => true, data: () => ({ activeCoupleId: 'family' }) });
+      .mockResolvedValueOnce(present({ activeCoupleId: 'family' }))
+      .mockResolvedValueOnce(present({ removedAt: null }));
     const changed = jest.fn();
     const restoring = jest.fn();
     const unsubscribe = repository.subscribeToAuth(changed, jest.fn(), restoring);
@@ -174,6 +218,12 @@ describe('repository auth lifecycle', () => {
 });
 
 describe('repository invite transfer', () => {
+  it('gives an actionable message for a denied invitation without exposing the code', async () => {
+    (runTransaction as jest.Mock).mockRejectedValueOnce({ code: 'permission-denied' });
+    const code = await repository.createInviteCode('aB12Il34mnOP56QrST78', authUser);
+    await expect(repository.joinWorkspaceWithInvite({ uid: 'guest' }, code)).rejects.toThrow('fresh code');
+  });
+
   it('matches the original text but not a misread family ID, and consumes the invite once', async () => {
     const family = 'aB12Il34mnOP56QrST78';
     const code = await repository.createInviteCode(family, authUser);
@@ -265,14 +315,25 @@ describe('owner test cycle replacement', () => {
 });
 
 describe('repository migration safety', () => {
-  const transaction = { get: jest.fn(), set: jest.fn(), update: jest.fn() };
+  const transaction = { get: jest.fn(), set: jest.fn(), update: jest.fn(), delete: jest.fn() };
 
   beforeEach(() => {
     (runTransaction as jest.Mock).mockImplementation((_db, action) => action(transaction));
-    transaction.get.mockImplementation(async (path: string) => path === 'couples/family'
-      ? { exists: () => true, data: () => ({ deletedAt: null }) }
-      : missing);
+    transaction.get.mockImplementation(async (path: string) => {
+      if (path === 'users/owner') return present({ activeCoupleId: 'family' });
+      return path === 'couples/family' ? present({ deletedAt: null }) : missing;
+    });
     (getDocsFromServer as jest.Mock).mockResolvedValue({ empty: true });
+  });
+
+  it('requires the same signed-in account and active family at commit', async () => {
+    await expect(repository.uploadMigration('family', { uid: 'other' }, snapshot)).rejects.toThrow('account');
+    expect(transaction.get).not.toHaveBeenCalled();
+    transaction.get.mockResolvedValueOnce(present({ activeCoupleId: 'elsewhere' }));
+    await expect(repository.uploadMigration('family', authUser, snapshot)).rejects.toThrow('family');
+    expect(transaction.get).toHaveBeenCalledWith('users/owner');
+    expect(transaction.set).not.toHaveBeenCalled();
+    expect(transaction.update).not.toHaveBeenCalled();
   });
 
   it('checks server data before uploading, even if the local chart is empty', async () => {
@@ -283,7 +344,7 @@ describe('repository migration safety', () => {
   });
 
   it('never overwrites a conflicting cycle ID', async () => {
-    transaction.get.mockResolvedValue({ exists: () => true, data: () => ({ deletedAt: null }) });
+    transaction.get.mockResolvedValue(present({ deletedAt: null, activeCoupleId: 'family' }));
     await expect(repository.uploadMigration('family', authUser, snapshot)).rejects.toThrow('cycle already exists');
     expect(transaction.set).not.toHaveBeenCalled();
   });
@@ -293,7 +354,8 @@ describe('repository migration safety', () => {
     const extended = { ...old, days: [{ date: old.startDate, cycleDay: 1, reading: 'low' as const }] };
     (getDocsFromServer as jest.Mock).mockResolvedValue({ empty: false, docs: [{ id: old.id }] });
     transaction.get.mockImplementation(async (path: string) => ({
-      exists: () => true, data: () => path.includes('members/') ? { role: 'owner' } : old,
+      exists: () => true, data: () => path === 'users/owner' ? { activeCoupleId: 'family' } :
+        path.includes('members/') ? { role: 'owner' } : old,
     }));
     await repository.uploadMigration('family', authUser, { ...snapshot, cycles: [extended] }, [old]);
     expect(transaction.set).not.toHaveBeenCalled();
@@ -306,7 +368,8 @@ describe('repository migration safety', () => {
     const extended = { ...old, days: [{ date: old.startDate, cycleDay: 1, reading: 'low' as const }] };
     (getDocsFromServer as jest.Mock).mockResolvedValue({ empty: false, docs: [{ id: old.id }] });
     transaction.get.mockImplementation(async (path: string) => ({
-      exists: () => true, data: () => path.includes('members/') ? { role: 'owner' } : extended,
+      exists: () => true, data: () => path === 'users/owner' ? { activeCoupleId: 'family' } :
+        path.includes('members/') ? { role: 'owner' } : extended,
     }));
     await expect(repository.uploadMigration('family', authUser, { ...snapshot, cycles: [extended] }, [old]))
       .rejects.toThrow('chart changed');
@@ -324,6 +387,44 @@ describe('repository migration safety', () => {
   });
 
   const change = { uid: 'owner', coupleId: 'family', deviceId: 'pixel', id: 'first' };
+  const automatic = {
+    kind: 'day' as const, field: 'log' as const, cycleId: 'cycle',
+    day: { date: '2026-01-02', cycleDay: 2, reading: 'peak' as const, isAutoPeak: true, notes: 'Auto-recorded 2nd Peak' },
+  };
+  const firstPeak = { date: '2026-01-01', cycleDay: 1, reading: 'peak' };
+  it('applies a valid automatic entry to an empty date only', async () => {
+    transaction.get.mockResolvedValue(present({ ...snapshot.cycles[0], days: [firstPeak] }));
+    await repository.commitEdit({ ...change, edit: { ...automatic, source: 'automatic' } });
+    expect(transaction.update).toHaveBeenCalledWith('couples/family/cycles/cycle',
+      expect.objectContaining({ days: [firstPeak, automatic.day] }));
+  });
+
+  it('does not treat a deliberately edited second peak as an automatic write', async () => {
+    const manual = { ...automatic.day, notes: 'Manual edit' };
+    transaction.get.mockResolvedValue(present({ ...snapshot.cycles[0], days: [firstPeak, automatic.day] }));
+    await repository.commitEdit({ ...change, edit: { ...automatic, day: manual, source: 'manual' } });
+    expect(transaction.update).toHaveBeenCalledWith('couples/family/cycles/cycle',
+      expect.objectContaining({ days: [firstPeak, manual] }));
+  });
+
+  it('retires a queued automatic entry for a deleted cycle without recreating it', async () => {
+    await repository.commitEdit({ ...change, edit: { ...automatic, source: 'automatic' } });
+    expect(transaction.update).toHaveBeenCalledTimes(1);
+    expect(transaction.update).toHaveBeenCalledWith('couples/family', expect.objectContaining({ 'syncReceipts.pixel': 'first' }));
+    expect(transaction.set).not.toHaveBeenCalled();
+  });
+  it.each([
+    [firstPeak, { date: '2026-01-02', cycleDay: 2, reading: 'low', notes: 'Manual', bleeding: 'light' }],
+    [firstPeak, { date: '2026-01-02', cycleDay: 2, reading: 'none', intercourse: true }],
+    [{ ...firstPeak, reading: 'low' }],
+  ])('acknowledges a stale automatic entry without rewriting server logs (%#)', async (...days) => {
+    transaction.get.mockResolvedValue(present({ ...snapshot.cycles[0], days }));
+    await repository.commitEdit({ ...change, edit: automatic });
+    expect(transaction.update).toHaveBeenCalledTimes(1);
+    expect(transaction.update).toHaveBeenCalledWith('couples/family', expect.objectContaining({ 'syncReceipts.pixel': 'first' }));
+    expect(transaction.set).not.toHaveBeenCalled();
+  });
+
   it('saves a cycle and its family receipt atomically', async () => {
     (getDocsFromServer as jest.Mock).mockResolvedValue({ docs: [] });
     await repository.commitEdit({ ...change, edit: { kind: 'add', cycle: snapshot.cycles[0] } });
@@ -360,14 +461,56 @@ describe('repository migration safety', () => {
     expect(transaction.update).not.toHaveBeenCalled();
   });
 
-  it('closes the previous cycle and creates the next together', async () => {
+  it('deletes only a completed cycle matching the reviewed history', async () => {
+    const expected = { ...snapshot.cycles[0], isComplete: true, endDate: '2026-01-31', cycleLength: 31 };
+    const edit = { kind: 'delete' as const, cycleId: 'cycle', expected };
+    const modified = { ...expected, days: [{ date: '2026-01-01', cycleDay: 1, reading: 'none' }] };
+    transaction.get.mockResolvedValue(present(modified));
+    await expect(repository.commitEdit({ ...change, edit })).rejects.toBeInstanceOf(ChartConflictError);
+    await expect(repository.commitEdit({ ...change, edit: { ...edit, expected: undefined } }))
+      .rejects.toBeInstanceOf(ChartConflictError);
+    expect(transaction.delete).not.toHaveBeenCalled();
+    expect(transaction.update).not.toHaveBeenCalled();
+    transaction.get.mockResolvedValue(present(expected));
+    await repository.commitEdit({ ...change, edit });
+    expect(transaction.delete).toHaveBeenCalledWith('couples/family/cycles/cycle');
+  });
+
+  it('blocks a past cycle overlapping a new server cycle', async () => {
+    (getDocsFromServer as jest.Mock).mockResolvedValue({ docs: [{ id: 'cycle', data: () => snapshot.cycles[0] }] });
+    await expect(repository.commitEdit({ ...change, edit: { kind: 'add', cycle: {
+      id: 'past', isComplete: true, startDate: '2025-12-15', endDate: '2026-01-01', days: [],
+    } } })).rejects.toBeInstanceOf(ChartConflictError);
+    expect(transaction.set).not.toHaveBeenCalled();
+    expect(transaction.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale day edits and competing rollovers without writing a receipt', async () => {
+    const closed = { ...snapshot.cycles[0], isComplete: true, endDate: '2026-01-31' };
     transaction.get.mockImplementation(async (path: string) => path.endsWith('/next')
-      ? missing : { exists: () => true, data: () => snapshot.cycles[0] });
+      ? missing : { exists: () => true, data: () => closed });
+    await expect(repository.commitEdit({ ...change, edit: {
+      kind: 'day', field: 'log', cycleId: 'cycle', day: { date: '2026-02-01', cycleDay: 32, reading: 'low' },
+    } })).rejects.toBeInstanceOf(ChartConflictError);
+    await expect(repository.commitEdit({ ...change, edit: {
+      kind: 'add', cycle: { ...snapshot.cycles[0], id: 'next', startDate: '2026-02-01' },
+      closing: { id: 'cycle', endDate: '2026-01-31' },
+    } })).rejects.toBeInstanceOf(ChartConflictError);
+    expect(transaction.update).not.toHaveBeenCalled();
+    expect(transaction.set).not.toHaveBeenCalled();
+  });
+
+  it('splits the latest server logs in the same transaction as opening the next cycle', async () => {
+    const remoteDay = { date: '2026-02-02', cycleDay: 33, reading: 'high', notes: 'Remote' };
+    transaction.get.mockImplementation(async (path: string) => path.endsWith('/next')
+      ? missing : { exists: () => true, data: () => ({ ...snapshot.cycles[0], days: [remoteDay] }) });
     await repository.commitEdit({ ...change, edit: {
       kind: 'add', cycle: { ...snapshot.cycles[0], id: 'next', startDate: '2026-02-01' },
       closing: { id: 'cycle', endDate: '2026-01-31' },
     } });
-    expect(transaction.update).toHaveBeenCalledWith('couples/family/cycles/cycle', expect.objectContaining({ isComplete: true }));
-    expect(transaction.set).toHaveBeenCalledWith('couples/family/cycles/next', expect.objectContaining({ isComplete: false }));
+    expect(transaction.update).toHaveBeenCalledWith('couples/family/cycles/cycle', expect.objectContaining({ isComplete: true, days: [] }));
+    expect(transaction.set).toHaveBeenCalledWith('couples/family/cycles/next', expect.objectContaining({
+      isComplete: false, days: [{ ...remoteDay, cycleDay: 2 }],
+    }));
   });
 });

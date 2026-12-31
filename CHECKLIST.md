@@ -80,7 +80,7 @@
 - [x] Add Firestore Security Rules denying by default
 - [x] Add Jest coverage for migration, role, and invite helpers
 - [x] Deploy dogfood Firestore rules and verify owner/spouse invite join on real devices
-- [ ] Run Firestore Security Rules tests in Firebase Emulator Suite
+- [x] Run Firestore Security Rules tests in Firebase Emulator Suite
 - [x] Add Google Sign-In app/repository implementation behind OAuth config gate
 - [x] Configure Google Sign-In OAuth client IDs/SHA fingerprints in Firebase/EAS
 - [x] Add React Native AsyncStorage-backed Firebase Auth persistence
@@ -103,7 +103,7 @@
 - [x] Add mocked repository/store regression tests for these failure paths
 - [ ] Re-verify both current phones: Google sign-in, restart, app lock, two-way edits, offline/reconnect
 - [ ] Verify staged import/cancel/restart on a synthetic empty family
-- [ ] Run Firestore rules emulator tests (unit mocks are not rules verification)
+- [x] Run Firestore rules emulator tests (unit mocks are not rules verification)
 - [ ] Verify installed native build/runtime before deciding OTA versus a new Play release
 
 No update or Firebase change was published by this reliability pass. Earlier device checkmarks above are historical, not acceptance of these changes.
@@ -119,11 +119,46 @@ No update or Firebase change was published by this reliability pass. Earlier dev
 - [x] Separate owner-only Start Fresh review for one unrelated open test cycle, with transaction and server readback.
 - [x] Test cancellation, sign-out, pending edits, stale data, invite and membership changes, duplicate submit and verification failure.
 - [x] Run open-cycle replacement rules test on demo Firestore; verify Android Dogfood OTA 0.9.1 / f797c984 against the exported bundle.
-- [ ] Publish updated open-cycle deletion rule separately; verify the installed Dogfood update, review counts, confirm once and compare history before daily use.
+- [x] Publish updated open-cycle deletion rule with the Phase 2A Firestore rules.
+- [ ] Compare restored Dogfood history to the stable chart before daily use.
 - [x] Test simulated restart, two-phone changes, account isolation and stale import review.
 - [ ] Run the two-Android acceptance test in CLOUD_SYNC_PLAN.md using a spare phone and synthetic data.
-- [ ] Verify rules in the emulator and test hard-conflict recovery before daily use.
+- [ ] Verify hard-conflict recovery on Android before daily use (see Phase 2B).
 - [ ] Keep stable history separate until review and two-phone acceptance pass.
+
+### Phase 2A: Dogfood authorization
+- [x] Require tester access for family operations; explicit UID denial overrides verified email fallback.
+- [x] Restrict invite listing to owners, bind invite use to joining, and protect family creator fields.
+- [x] Recheck stale profile membership and require a fresh post-removal invite for rejoining.
+- [x] Test access, revocation, role boundaries, edits, invites, rejoin, replacement and family deletion in the demo emulator.
+- [x] Confirm family owner UID approval, check outstanding invites, deploy and verify Firestore rules and Android Dogfood OTA 0.9.1 / e37f8bd2.
+- [ ] Smoke-test on a disposable family with two Android accounts.
+
+### Phase 2B: Chart integrity and recovery
+- [x] Require real calendar dates, unique cycles and daily entries, consistent day numbers and a matching open cycle at import.
+- [x] Offer a reviewed repair for known legacy JSON boundary errors. Refuse conflicting entries and keep the source file unchanged.
+- [x] Preserve and reindex existing entries on rollover, including entries added by another phone before commit.
+- [x] Guard drafts on sync refresh and compare completed cycles again before deletion.
+- [x] Save conflicting edits and dependent changes separately, resume unrelated writes, and limit review to the verified account and family.
+- [x] Local verification: 150 Jest tests, TypeScript and Android Dogfood bundle export (December 30, 2026).
+- [x] Publish Phase 2B to Android Dogfood and confirm update 0.9.1 / c22191e6 on the owner's phone.
+- [ ] Verify the short disposable-family test in CLOUD_SYNC_PLAN.md.
+
+### Phase 2C: Stable isolation
+- [x] Separate stable profiles and channels from the Dogfood environment, sign-in plugin and Firebase settings.
+- [x] Check native Android identity and manifest before starting Dogfood services. Block unverified caches.
+- [x] Keep the original local storage key, chart, settings and backup path without creating cloud migrations.
+- [x] Test stable startup without Dogfood native modules and exercise local JSON, CSV, PDF and reminder paths.
+- [x] Verify Android autolinking and both Hermes bundle source maps. 170 tests, TypeScript and diff checks passed.
+- [x] Confirm Android Dogfood 0.9.1 / 67e64182 retained the session and displayed the chart.
+- [ ] Rehearse a stable upgrade and rollback on a spare Android with synthetic data before merge.
+
+### Phase 2D: Offline replay and backup ownership
+- [x] Recheck automatic second peaks locally and at commit. Skip stale automation without overwriting another phone's entry.
+- [x] Restrict staged backups to the initiating account and family, including after restart and during file selection.
+- [x] Add 13 regression tests. Verify 183 Jest tests, TypeScript, both Firestore emulator suites and both Android exports.
+- [x] Publish 2D and verify the Android Dogfood channel serves 0.9.1 / 5981bb32.
+- [ ] Confirm 5981bb32 on-device before merge.
 
 ### Build & Deployment
 - [x] Set up EAS Build
@@ -188,7 +223,7 @@ No update or Firebase change was published by this reliability pass. Earlier dev
 *   **Beta Status:** Stabilization, backup, history, PDF export, and cycle data integrity fixes are merged to `main` and published to the `preview` OTA channel.
 *   **Cloud Dogfood Status:** Cloud sync v1 is implemented on `codex/cloud-sync-v1` for Android dogfood builds only. Stable `com.daoster.app` remains configured as the default package.
 *   **Known Issues:** Adaptive icon might be slightly cropped on some Androids (Todo). Raw CSV import is developer-oriented; JSON backup is the reliable restore path. Auth persistence now uses React Native AsyncStorage and needs device verification through app restarts/OTA reloads. App lock and native Google Sign-In use native modules, so they need a new dogfood build and should not be shipped by OTA alone.
-*   **Dogfood Access:** Hardened dogfood builds now require approved testers in Firestore `dogfoodAllowedUsers/{firebase-auth-uid}` or `dogfoodAllowedEmails/{exact-auth-email}` docs with `enabled: true`; `EXPO_PUBLIC_DOGFOOD_ALLOWED_EMAILS` can also be set as an extra client-side gate.
+*   **Dogfood Access:** Explicit `dogfoodAllowedUsers/{firebase-auth-uid}` decisions take precedence. Only verified lowercase email fallback is allowed without a UID document. See Phase 2A in CLOUD_SYNC_PLAN.md before publishing.
 *   **Dogfood Language:** Backend/data model names stay stable for now (`couples`, workspace-oriented repository names); user-facing copy now says "family chart."
 *   **Google OAuth Setup:** Firebase project `fidelis-dogfood`, Android app id `1:1054762540951:android:e70c43a2b8f9cb852b2ed2`, and package `com.daoster.app.dogfood` have Play App signing SHA-1/SHA-256 fingerprints, Google Auth, and EAS `preview` Google client IDs configured.
-*   **Next Priority:** Create a new dogfood Play build for native Google Sign-In and the app-lock module, device-verify Google Sign-In/app lock/auth persistence, then add emulator rules tests for invite/owner/member paths.
+*   **Next Priority:** Complete remaining device and rollback checks in CLOUD_SYNC_PLAN.md before a merge to `main`.

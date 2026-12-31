@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { View, StyleSheet, ScrollView, Linking, Alert, Platform, Modal, Share } from 'react-native';
-import * as LocalAuthentication from 'expo-local-authentication';
+import { isDogfoodBuild } from '../appVariant';
 import { Text, Card, Switch, Divider, List, Button, Portal, Dialog } from 'react-native-paper';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { useCycleStore } from '../store';
@@ -104,6 +104,7 @@ export default function SettingsScreen({ navigation }: Props) {
       return;
     }
 
+    const LocalAuthentication = require('expo-local-authentication') as typeof import('expo-local-authentication');
     const enrolledLevel = await LocalAuthentication.getEnrolledLevelAsync();
     if (enrolledLevel === LocalAuthentication.SecurityLevel.NONE) {
       Alert.alert(
@@ -208,7 +209,7 @@ Please describe the bug or feedback below:\n\n`;
   const confirmRemoveMember = (memberUid: string) => {
     Alert.alert(
       'Remove Member?',
-      'This will remove this account from the shared family chart.',
+      'This stops future sync. Previously downloaded data may remain on their device. To rejoin, they will need a new invite created after removal.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Remove', style: 'destructive', onPress: () => removeWorkspaceMember(memberUid) },
@@ -587,27 +588,29 @@ Please describe the bug or feedback below:\n\n`;
       </Card>
 
       {/* Privacy */}
-      <Card style={styles.card}>
-        <Card.Content>
-          <Text variant="titleMedium" style={styles.sectionTitle}>
-            Privacy
-          </Text>
+      {isDogfoodBuild() && (
+        <Card style={styles.card}>
+          <Card.Content>
+            <Text variant="titleMedium" style={styles.sectionTitle}>
+              Privacy
+            </Text>
 
-          <View style={styles.settingRow}>
-            <View style={styles.settingInfo}>
-              <Text variant="bodyLarge">App Lock</Text>
-              <Text variant="bodySmall" style={styles.settingDescription}>
-                Require fingerprint, face unlock, or device passcode before showing your family chart.
-              </Text>
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <Text variant="bodyLarge">App Lock</Text>
+                <Text variant="bodySmall" style={styles.settingDescription}>
+                  Require fingerprint, face unlock, or device passcode before showing your family chart.
+                </Text>
+              </View>
+              <Switch
+                value={Boolean(settings.appLockEnabled)}
+                onValueChange={handleAppLockToggle}
+                color={COLORS.primary}
+              />
             </View>
-            <Switch
-              value={Boolean(settings.appLockEnabled)}
-              onValueChange={handleAppLockToggle}
-              color={COLORS.primary}
-            />
-          </View>
-        </Card.Content>
-      </Card>
+          </Card.Content>
+        </Card>
+      )}
 
       {/* Data Management */}
       <Card style={styles.card}>

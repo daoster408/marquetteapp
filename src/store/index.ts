@@ -1,11 +1,13 @@
 import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { isDogfoodBuild, isDogfoodInstall } from '../appVariant';
 import {
   AppSettings,
   BleedingLevel,
   CloudMode,
   CloudUser,
+  CloudWorkspaceData,
   CoupleMember,
   Cycle,
   DayLog,
@@ -20,12 +22,12 @@ import {
   getCycleDay,
   getTodayISO,
 } from '../utils/marquetteAlgorithm';
-import { getCyclePeakDay, normalizeCycleData, sortCycleDays } from '../utils/cycleData';
+import { containsDate, normalizeCycleData, overlaps, sortCycleDays, splitCycle, validDate, validateHistory } from '../utils/cycleData';
 import { generateMockCycles } from '../utils/mockData';
 import { parseCSVData } from '../utils/importData';
 import { canUploadMigration, createMigrationSnapshot, FreshStartReview, reviewExtension, sameCycle, validateFreshStart } from '../services/cloudSync/migration';
 import { CloudRepository, getActiveMember, GoogleCredentials, isOwner, SessionReadError } from '../services/cloudSync/repository';
-import { ChartEdit, ChartScope, isTransient, matchesScope, overlayEdits, PendingEdit } from '../services/cloudSync/edits';
+import { applyDay, AUTO_PEAK_NOTE, ChartConflictError, ChartEdit, ChartScope, isTransient, matchesScope, overlayEdits, PendingEdit, separateConflict } from '../services/cloudSync/edits';
 
 const defaultSettings: AppSettings = {
   conservativeMode: false,
@@ -41,15 +43,18 @@ let authRestoreTimeout: ReturnType<typeof setTimeout> | null = null;
 let workspaceSyncTimeout: ReturnType<typeof setTimeout> | null = null;
 let sessionGeneration = 0;
 let workspaceGeneration = 0;
+let confirmed: CloudWorkspaceData | null = null;
 
 function stopWorkspaceSubscription() {
   workspaceGeneration++;
+  confirmed = null;
   workspaceUnsubscribe?.();
   workspaceUnsubscribe = null;
   if (workspaceSyncTimeout) clearTimeout(workspaceSyncTimeout);
 }
 
 function getCloudRepository(): CloudRepository {
+  if (!isDogfoodBuild()) throw new Error('Cloud sync is unavailable in this build.');
   if (!cloudRepository) {
     cloudRepository = require('../services/cloudSync/firestoreRepository').firestoreCycleRepository;
   }
@@ -97,10 +102,15 @@ interface CycleState {
   latestInviteCode: string | null;
   pendingLocalMigration: MigrationSnapshot | null;
   pendingMigrationCoupleId: string | null;
+  pendingMigrationUid: string | null;
+  getPendingMigration: () => MigrationSnapshot | null;
   extensionOwnerUid: string | null;
   cycleDataSource: 'local' | 'cloud';
   cachedScope: ChartScope | null;
   pendingEdits: PendingEdit[];
+  recoveryEdits: PendingEdit[];
+  getRecoveryEdits: () => PendingEdit[];
+  dismissRecovery: (ids: string[]) => void;
   syncDeviceId: string;
   migrationDismissedCoupleIds: string[];
   migrationCompletedCoupleIds: string[];
@@ -123,14 +133,14 @@ interface CycleState {
   isCurrentUserOwner: () => boolean;
 
   // Cycle actions
-  startNewCycle: (startDate?: string) => void;
-  logDay: (reading: MonitorReading, bleeding?: BleedingLevel, notes?: string) => void;
-  logDayForDate: (date: string, reading: MonitorReading, bleeding?: BleedingLevel, notes?: string) => void;
+  startNewCycle: (startDate?: string) => boolean;
+  recordAutoPeak: () => boolean;
+  logDayForDate: (date: string, reading: MonitorReading, bleeding?: BleedingLevel, notes?: string) => boolean;
   updateSettings: (settings: Partial<AppSettings>) => void;
-  markMonitorReset: (date?: string) => void;
-  toggleIntercourse: (date: string) => void;
-  deleteCompletedCycle: (cycleId: string) => void;
-  addCompletedCycle: (cycle: Cycle) => void;
+  markMonitorReset: (date?: string) => boolean;
+  toggleIntercourse: (date: string) => boolean;
+  deleteCompletedCycle: (cycleId: string, reviewed?: Cycle) => boolean;
+  addCompletedCycle: (cycle: Cycle) => boolean;
 
   // Getters
   getCurrentCycle: () => Cycle | null;
@@ -236,7 +246,29 @@ export const useCycleStore = create<CycleState>()(
           await getCloudRepository().commitEdit(next);
           set(state => ({ pendingEdits: state.pendingEdits.filter(item => item.id !== next.id) }));
         } catch (error) {
-          if (generation === workspaceGeneration) {
+          if (generation !== workspaceGeneration) return;
+          const state = get();
+          if (error instanceof ChartConflictError && confirmed?.couple?.id === next.coupleId &&
+              state.cloudMode === 'ready' && matchesScope(next, state.cloudUser?.uid, state.activeCoupleId)) {
+            const { pending, recovery } = separateConflict(state.pendingEdits, next);
+            const chart = overlayEdits(confirmed.cycles, confirmed.settings,
+              pending.filter(item => matchesScope(item, next.uid, next.coupleId)));
+            // Archive and clear from replay in one durable write. No cloud write
+            // is issued to resolve a conflict, and the live listener stays open.
+            try {
+              await set({
+                pendingEdits: pending,
+                recoveryEdits: [...state.recoveryEdits, ...recovery],
+                cycles: chart.cycles,
+                currentCycleId: getCurrentCycleId(chart.cycles),
+                settings: { ...state.settings, ...chart.settings },
+              });
+            } catch {
+              if (generation === workspaceGeneration) {
+                connectionFailed(new Error('Could not save recovery data. Free device storage and retry.'));
+              }
+            }
+          } else {
             connectionFailed(isTransient(error) ? error as Error :
               new Error('A change could not be saved. It remains on this device. Check family access and retry.'));
           }
@@ -275,7 +307,8 @@ export const useCycleStore = create<CycleState>()(
             if (generation !== workspaceGeneration) return;
             workspaceSyncTimeout && clearTimeout(workspaceSyncTimeout);
             const activeMember = getActiveMember(data.members, get().cloudUser?.uid);
-            const localSettings = get().settings;
+            const state = get();
+            const localSettings = state.settings;
 
             if (!data.couple || data.couple.id !== coupleId || data.couple.deletedAt || !activeMember) {
               stopWorkspaceSubscription();
@@ -292,6 +325,15 @@ export const useCycleStore = create<CycleState>()(
             }
 
             const uid = activeMember.uid;
+            // A pre-sign-in local chart has no account until the first verified
+            // family snapshot. Never claim a prior cloud import this way.
+            const bindLocal = state.cycleDataSource === 'local' && state.pendingLocalMigration &&
+              !state.pendingMigrationCoupleId && !state.pendingMigrationUid;
+            const pendingMigrationUid = bindLocal ? uid : state.pendingMigrationUid;
+            const pendingMigrationCoupleId = bindLocal ? coupleId : state.pendingMigrationCoupleId;
+            const resolved = pendingMigrationUid === uid && pendingMigrationCoupleId === coupleId &&
+              (state.migrationDismissedCoupleIds.includes(coupleId) || state.migrationCompletedCoupleIds.includes(coupleId));
+            confirmed = data;
             const pending = get().pendingEdits.filter(item => matchesScope(item, uid, coupleId));
             const chart = overlayEdits(data.cycles, data.settings, pending);
             clearTimeout(retryTimer);
@@ -307,12 +349,10 @@ export const useCycleStore = create<CycleState>()(
                 ...localSettings,
                 ...chart.settings,
               },
-              pendingLocalMigration:
-                (!get().pendingMigrationCoupleId || get().pendingMigrationCoupleId === coupleId) &&
-                (get().migrationDismissedCoupleIds.includes(coupleId) ||
-                get().migrationCompletedCoupleIds.includes(coupleId))
-                  ? null
-                  : get().pendingLocalMigration,
+              pendingMigrationUid: resolved ? null : pendingMigrationUid,
+              pendingMigrationCoupleId: resolved ? null : pendingMigrationCoupleId,
+              pendingLocalMigration: resolved ? null : state.pendingLocalMigration,
+              extensionOwnerUid: resolved ? null : state.extensionOwnerUid,
               cloudError: null,
             });
             void flush();
@@ -353,16 +393,37 @@ export const useCycleStore = create<CycleState>()(
         freshStartBusy: false,
         pendingLocalMigration: null,
         pendingMigrationCoupleId: null,
+        pendingMigrationUid: null,
+        getPendingMigration: () => {
+          const state = get();
+          const uid = state.cloudUser?.uid;
+          const family = state.activeCoupleId;
+          if (state.cloudMode !== 'ready' || !uid || !family ||
+              !matchesScope(state.cachedScope, uid, family) ||
+              state.pendingMigrationUid !== uid || state.pendingMigrationCoupleId !== family ||
+              (state.extensionOwnerUid && state.extensionOwnerUid !== uid)) return null;
+          return state.pendingLocalMigration;
+        },
         extensionOwnerUid: null,
         cycleDataSource: 'local',
         cachedScope: null,
         pendingEdits: [],
+        recoveryEdits: [],
+        getRecoveryEdits: () => {
+          const { cloudMode, cachedScope, activeCoupleId, cloudUser, recoveryEdits } = get();
+          if (cloudMode !== 'ready' || !matchesScope(cachedScope, cloudUser?.uid, activeCoupleId)) return [];
+          return recoveryEdits.filter(item => matchesScope(item, cloudUser?.uid, activeCoupleId));
+        },
+        dismissRecovery: ids => {
+          const reviewed = get().getRecoveryEdits().filter(item => ids.includes(item.id));
+          set({ recoveryEdits: get().recoveryEdits.filter(item => !reviewed.includes(item)) });
+        },
         syncDeviceId: generateId(),
         migrationDismissedCoupleIds: [],
         migrationCompletedCoupleIds: [],
 
         initializeCloudSync: () => {
-          if (authUnsubscribe) return;
+          if (!isDogfoodBuild() || authUnsubscribe) return;
           clearTimeout(retryTimer);
           const generation = ++sessionGeneration;
           let repository: CloudRepository;
@@ -379,6 +440,15 @@ export const useCycleStore = create<CycleState>()(
           }
 
           const cloudConfigured = repository.isConfigured();
+          if (!cloudConfigured) {
+            set({
+              cloudConfigured: false,
+              googleSignInConfigured: false,
+              cloudMode: 'error',
+              cloudError: 'Cloud configuration is missing. Your saved chart has not been changed.',
+            });
+            return;
+          }
           const googleSignInConfigured = repository.isGoogleSignInConfigured();
           const migrationSnapshot = get().cycleDataSource === 'local' ? createMigrationSnapshot(
             get().cycles,
@@ -390,15 +460,9 @@ export const useCycleStore = create<CycleState>()(
             cloudConfigured,
             googleSignInConfigured,
             pendingLocalMigration: migrationSnapshot,
-            cloudMode: cloudConfigured ? (get().cloudMode === 'cached' ? 'cached' : 'restoring-auth') : 'local',
+            cloudMode: get().cloudMode === 'cached' ? 'cached' : 'restoring-auth',
           });
 
-          if (!cloudConfigured) {
-            if (get().cycleDataSource === 'cloud') {
-              set({ cloudMode: 'error', cloudError: 'Cloud configuration is missing. Your saved chart has not been changed.' });
-            }
-            return;
-          }
           const startAuthRestoreTimer = () => {
             if (authRestoreTimeout) clearTimeout(authRestoreTimeout);
             authRestoreTimeout = setTimeout(() => {
@@ -563,9 +627,9 @@ export const useCycleStore = create<CycleState>()(
         },
 
         uploadLocalDataToCloud: async () => {
-          const { activeCoupleId, cloudUser, pendingLocalMigration, cycles, migrationCompletedCoupleIds } = get();
-          if (!activeCoupleId || !cloudUser || get().cloudMode !== 'ready') return;
-          if (get().pendingMigrationCoupleId && get().pendingMigrationCoupleId !== activeCoupleId) return;
+          const { activeCoupleId, cloudUser, cycles, migrationCompletedCoupleIds } = get();
+          const pendingLocalMigration = get().getPendingMigration();
+          if (!activeCoupleId || !cloudUser || !pendingLocalMigration) return;
           const generation = sessionGeneration;
 
           if (get().pendingEdits.some(item => matchesScope(item, cloudUser.uid, activeCoupleId))) {
@@ -578,31 +642,34 @@ export const useCycleStore = create<CycleState>()(
             return;
           }
           const permission = canUploadMigration(pendingLocalMigration, extension ? [] : cycles);
-          if (!permission.allowed || !pendingLocalMigration) {
+          if (!permission.allowed) {
             set({ cloudError: permission.reason || 'Migration is not available.' });
             return;
           }
 
           try {
             await getCloudRepository().uploadMigration(activeCoupleId, cloudUser, pendingLocalMigration, extension ? cycles : []);
-            if (generation !== sessionGeneration) return;
+            if (generation !== sessionGeneration || get().getPendingMigration() !== pendingLocalMigration) return;
             set({
               pendingLocalMigration: null,
               pendingMigrationCoupleId: null,
+              pendingMigrationUid: null,
               extensionOwnerUid: null,
               migrationCompletedCoupleIds: [...new Set([...migrationCompletedCoupleIds, activeCoupleId])],
               cloudError: null,
             });
           } catch (error) {
-            setCloudError(error);
+            if (generation === sessionGeneration && get().getPendingMigration() === pendingLocalMigration) setCloudError(error);
           }
         },
 
         dismissLocalMigration: () => {
+          if (!get().getPendingMigration()) return;
           const { activeCoupleId, migrationDismissedCoupleIds } = get();
           set({
             pendingLocalMigration: null,
             pendingMigrationCoupleId: null,
+            pendingMigrationUid: null,
             extensionOwnerUid: null,
             migrationDismissedCoupleIds: activeCoupleId
               ? [...new Set([...migrationDismissedCoupleIds, activeCoupleId])]
@@ -620,7 +687,10 @@ export const useCycleStore = create<CycleState>()(
 
           try {
             const code = await getCloudRepository().createInviteCode(activeCoupleId, cloudUser);
-            set({ latestInviteCode: code, cloudError: null });
+            if (get().cloudUser?.uid === cloudUser.uid && get().activeCoupleId === activeCoupleId &&
+                get().isCurrentUserOwner()) {
+              set({ latestInviteCode: code, cloudError: null });
+            }
           } catch (error) {
             setCloudError(error);
           }
@@ -655,6 +725,7 @@ export const useCycleStore = create<CycleState>()(
 
           try {
             await getCloudRepository().removeMember(activeCoupleId, cloudUser, memberUid);
+            set({ latestInviteCode: null });
           } catch (error) {
             setCloudError(error);
           }
@@ -692,69 +763,58 @@ export const useCycleStore = create<CycleState>()(
         },
 
         startNewCycle: (startDate?: string) => {
-          if (!canEditChart()) return;
+          if (!canEditChart()) return false;
           const today = startDate || getTodayISO();
           const state = get();
           const currentCycle = state.currentCycleId
             ? state.cycles.find(c => c.id === state.currentCycleId)
             : null;
 
-          if (today > getTodayISO() || (currentCycle && today <= currentCycle.startDate)) {
-            return;
+          if (!validDate(today) || today > getTodayISO() || (currentCycle && today <= currentCycle.startDate)) {
+            return false;
           }
+          const next: Cycle = { id: generateId(), startDate: today, days: [], isComplete: false };
+          if (state.cycles.some(c => c.id !== currentCycle?.id && overlaps(c, next))) return false;
 
-          let updatedCycles = [...state.cycles];
-
-          if (state.currentCycleId) {
-            updatedCycles = updatedCycles.map(cycle => {
-              if (cycle.id !== state.currentCycleId) return cycle;
-
-              const prevEndDate = addDaysToISO(today, -1);
-              const cycleLength = getCycleDay(cycle, prevEndDate);
-              const days = sortCycleDays(cycle.days);
-              const peakDay = getCyclePeakDay({ ...cycle, days });
-              const lutealPhaseLength = peakDay && cycleLength > peakDay
-                ? cycleLength - peakDay
-                : undefined;
-              const completedCycle = {
-                ...cycle,
-                days,
-                peakDay,
-                endDate: prevEndDate,
-                cycleLength,
-                lutealPhaseLength,
-                isComplete: true,
-              };
-              return completedCycle;
-            });
+          const split = currentCycle ? splitCycle(currentCycle, next) : null;
+          if (split) {
+            try {
+              validateHistory([split.closed, split.opened], next.id);
+            } catch {
+              return false;
+            }
           }
-
-          const newCycle: Cycle = {
-            id: generateId(),
-            startDate: today,
-            days: [],
-            isComplete: false,
-          };
-          record({
-            cycles: [...updatedCycles, newCycle],
-            currentCycleId: newCycle.id,
-          }, {
-            kind: 'add', cycle: newCycle,
+          const cycles = state.cycles.map(c => split && c.id === split.closed.id ? split.closed : c);
+          cycles.push(split?.opened ?? next);
+          record({ cycles, currentCycleId: next.id }, {
+            kind: 'add', cycle: next,
             closing: currentCycle ? { id: currentCycle.id, endDate: addDaysToISO(today, -1) } : undefined,
           });
+          return true;
         },
 
-        logDay: (reading, bleeding, notes) => {
-          get().logDayForDate(getTodayISO(), reading, bleeding, notes);
+        recordAutoPeak: () => {
+          if (!canEditChart()) return false;
+          const cycle = get().getCurrentCycle();
+          const date = getTodayISO();
+          if (!cycle || !containsDate(cycle, date)) return false;
+          const edit: ChartEdit = {
+            kind: 'day', field: 'log', source: 'automatic', cycleId: cycle.id,
+            day: { date, cycleDay: getCycleDay(cycle, date), reading: 'peak', isAutoPeak: true, notes: AUTO_PEAK_NOTE },
+          };
+          const updated = applyDay(cycle, edit);
+          if (updated === cycle) return false;
+          record({ cycles: get().cycles.map(item => item.id === cycle.id ? updated : item) }, edit);
+          return true;
         },
 
         logDayForDate: (date, reading, bleeding, notes) => {
-          if (!canEditChart()) return;
+          if (!canEditChart()) return false;
           const state = get();
-          if (!state.currentCycleId) return;
+          if (!state.currentCycleId) return false;
 
           const currentCycle = state.cycles.find(c => c.id === state.currentCycleId);
-          if (!currentCycle) return;
+          if (!currentCycle || !containsDate(currentCycle, date) || date > getTodayISO()) return false;
 
           const cycleDay = getCycleDay(currentCycle, date);
           const existingPeakDay = findPeakDay(currentCycle.days);
@@ -792,8 +852,9 @@ export const useCycleStore = create<CycleState>()(
           });
 
           record({ cycles: updatedCycles }, {
-            kind: 'day', field: 'log', cycleId: currentCycle.id, day: updatedDays.find(day => day.date === date)!,
+            kind: 'day', field: 'log', source: 'manual', cycleId: currentCycle.id, day: updatedDays.find(day => day.date === date)!,
           });
+          return true;
         },
 
         updateSettings: newSettings => {
@@ -809,13 +870,13 @@ export const useCycleStore = create<CycleState>()(
         },
 
         markMonitorReset: (date?: string) => {
-          if (!canEditChart()) return;
+          if (!canEditChart()) return false;
           const state = get();
-          if (!state.currentCycleId) return;
+          if (!state.currentCycleId) return false;
 
           const resetDate = date || getTodayISO();
           const currentCycle = state.cycles.find(c => c.id === state.currentCycleId);
-          if (!currentCycle) return;
+          if (!currentCycle || !containsDate(currentCycle, resetDate) || resetDate > getTodayISO()) return false;
 
           const cycleDay = getCycleDay(currentCycle, resetDate);
           const resetLog: DayLog = {
@@ -840,15 +901,16 @@ export const useCycleStore = create<CycleState>()(
           }, {
             kind: 'day', field: 'log', cycleId: currentCycle.id, day: updatedDays.find(day => day.date === resetDate)!,
           });
+          return true;
         },
 
         toggleIntercourse: date => {
-          if (!canEditChart()) return;
+          if (!canEditChart()) return false;
           const state = get();
-          if (!state.currentCycleId) return;
+          if (!state.currentCycleId) return false;
 
           const currentCycle = state.cycles.find(c => c.id === state.currentCycleId);
-          if (!currentCycle) return;
+          if (!currentCycle || !containsDate(currentCycle, date) || date > getTodayISO()) return false;
 
           const existingIndex = currentCycle.days.findIndex(d => d.date === date);
           const updatedDays = existingIndex >= 0
@@ -871,28 +933,38 @@ export const useCycleStore = create<CycleState>()(
           }, {
             kind: 'day', field: 'intercourse', cycleId: currentCycle.id, day: updatedDays.find(day => day.date === date)!,
           });
+          return true;
         },
 
-        deleteCompletedCycle: cycleId => {
-          if (!canEditChart()) return;
+        deleteCompletedCycle: (cycleId, reviewed) => {
+          if (!canEditChart()) return false;
           const state = get();
           const cycleToDelete = state.cycles.find(cycle => cycle.id === cycleId);
 
-          if (!cycleToDelete || !cycleToDelete.isComplete || cycleId === state.currentCycleId) {
-            return;
+          if (!cycleToDelete || !cycleToDelete.isComplete || cycleId === state.currentCycleId ||
+              (reviewed && !sameCycle(reviewed, cycleToDelete))) {
+            return false;
           }
 
           record({
             cycles: state.cycles.filter(cycle => cycle.id !== cycleId),
-          }, { kind: 'delete', cycleId });
+          }, { kind: 'delete', cycleId, expected: cycleToDelete });
+          return true;
         },
 
         addCompletedCycle: cycle => {
-          if (!canEditChart()) return;
+          if (!canEditChart() || !cycle.isComplete || !cycle.endDate || cycle.endDate > getTodayISO()) return false;
+          if (get().cycles.some(c => c.id === cycle.id || overlaps(c, cycle))) return false;
+          try {
+            validateHistory([cycle]);
+          } catch {
+            return false;
+          }
           const normalized = normalizeCycleData(cycle);
           record({
             cycles: [...get().cycles, normalized].sort((a, b) => a.startDate.localeCompare(b.startDate)),
           }, { kind: 'add', cycle: normalized });
+          return true;
         },
 
         getCurrentCycle: () => {
@@ -923,6 +995,7 @@ export const useCycleStore = create<CycleState>()(
             settings: defaultSettings,
             pendingLocalMigration: null,
             pendingMigrationCoupleId: null,
+            pendingMigrationUid: null,
             cycleDataSource: 'local',
           });
         },
@@ -958,7 +1031,8 @@ export const useCycleStore = create<CycleState>()(
           const cycles = backup.cycles.map(normalizeCycleData);
           const state = get();
           if (state.cloudConfigured || state.cloudMode !== 'local') {
-            if (state.cloudMode !== 'ready' || !state.activeCoupleId) {
+            if (state.cloudMode !== 'ready' || !state.activeCoupleId || !state.cloudUser ||
+                !matchesScope(state.cachedScope, state.cloudUser.uid, state.activeCoupleId)) {
               throw new Error('Connect to your family chart before importing a backup.');
             }
             if (state.pendingEdits.some(item => matchesScope(item, state.cloudUser?.uid, state.activeCoupleId))) {
@@ -968,24 +1042,28 @@ export const useCycleStore = create<CycleState>()(
               throw new Error('This family chart already has data. Only the owner can add missing history from a backup.');
             }
             if (!cycles.length) throw new Error('This backup has no cycles to upload.');
+            validateHistory(cycles, backup.currentCycleId);
             const plan = reviewExtension(cycles, state.cycles);
             if (!plan.writes.length) throw new Error('Your family chart already has this history.');
             set({
               pendingLocalMigration: createMigrationSnapshot(cycles, backup.currentCycleId, backup.settings),
               pendingMigrationCoupleId: state.activeCoupleId,
-              extensionOwnerUid: state.cycles.length ? state.cloudUser!.uid : null,
+              pendingMigrationUid: state.cloudUser.uid,
+              extensionOwnerUid: state.cycles.length ? state.cloudUser.uid : null,
               migrationDismissedCoupleIds: state.migrationDismissedCoupleIds.filter(id => id !== state.activeCoupleId),
               migrationCompletedCoupleIds: state.migrationCompletedCoupleIds.filter(id => id !== state.activeCoupleId),
               cloudError: null,
             });
             return;
           }
+          validateHistory(cycles, backup.currentCycleId);
           set({
             cycles,
             currentCycleId: backup.currentCycleId,
             settings: { ...backup.settings, appLockEnabled: state.settings.appLockEnabled },
-            pendingLocalMigration: createMigrationSnapshot(cycles, backup.currentCycleId, backup.settings),
+            pendingLocalMigration: null,
             pendingMigrationCoupleId: null,
+            pendingMigrationUid: null,
             cycleDataSource: 'local',
           });
         },
@@ -1011,7 +1089,32 @@ export const useCycleStore = create<CycleState>()(
         removeItem: AsyncStorage.removeItem,
       })),
       skipHydration: true,
-      partialize: state => ({
+      merge: (persisted, current) => {
+        const saved = persisted as Partial<CycleState> | undefined;
+        if (!saved) return current;
+        if (isDogfoodBuild()) {
+          // Legacy extensions had an owner. An unbound 2C file selection must
+          // be selected again, not assigned to the next person who signs in.
+          return { ...current, ...saved, pendingMigrationUid: saved.pendingMigrationUid ?? saved.extensionOwnerUid ?? null };
+        }
+        // Stable reads the original local fields only. Do not promote an
+        // unverified family cache or discard unsent changes on a later write.
+        if (saved.cycleDataSource === 'cloud' || saved.cachedScope ||
+            saved.pendingEdits?.length || saved.recoveryEdits?.length) {
+          throw new Error('Cannot open a family cache as local data.');
+        }
+        return {
+          ...current,
+          cycles: saved.cycles ?? current.cycles,
+          currentCycleId: saved.currentCycleId ?? null,
+          settings: { ...defaultSettings, ...saved.settings },
+        };
+      },
+      partialize: state => !isDogfoodBuild() ? {
+        cycles: state.cycles,
+        currentCycleId: state.currentCycleId,
+        settings: state.settings,
+      } : ({
         cycles: state.cycles,
         currentCycleId: state.currentCycleId,
         settings: state.settings,
@@ -1019,8 +1122,10 @@ export const useCycleStore = create<CycleState>()(
         cachedScope: state.cachedScope,
         syncDeviceId: state.syncDeviceId,
         pendingEdits: state.pendingEdits,
+        recoveryEdits: state.recoveryEdits,
         pendingLocalMigration: state.pendingLocalMigration,
         pendingMigrationCoupleId: state.pendingMigrationCoupleId,
+        pendingMigrationUid: state.pendingMigrationUid,
         extensionOwnerUid: state.extensionOwnerUid,
         migrationDismissedCoupleIds: state.migrationDismissedCoupleIds,
         migrationCompletedCoupleIds: state.migrationCompletedCoupleIds,
@@ -1029,12 +1134,29 @@ export const useCycleStore = create<CycleState>()(
   )
 );
 
+// Picking a file (and confirming repairs) can outlive the initiating session.
+export function captureImportTarget() {
+  const { cloudUser, activeCoupleId, cloudMode } = useCycleStore.getState();
+  const uid = cloudUser?.uid;
+  return () => {
+    const current = useCycleStore.getState();
+    if (current.cloudMode !== cloudMode || current.cloudUser?.uid !== uid ||
+        current.activeCoupleId !== activeCoupleId) {
+      throw new Error('The account or family changed. Choose the file again.');
+    }
+    return current;
+  };
+}
+
 export async function initializeAppStore() {
+  if (isDogfoodInstall() && !isDogfoodBuild()) {
+    throw new Error('Incompatible Dogfood update. Saved data has not been changed.');
+  }
   if (!useCycleStore.persist.hasHydrated()) {
     await useCycleStore.persist.rehydrate();
   }
   if (!useCycleStore.persist.hasHydrated()) {
     throw new Error('Saved data could not be opened. Retry without clearing app storage.');
   }
-  useCycleStore.getState().initializeCloudSync();
+  if (isDogfoodBuild()) useCycleStore.getState().initializeCloudSync();
 }

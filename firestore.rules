@@ -6,10 +6,6 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function userPath(uid) {
-      return /databases/$(database)/documents/users/$(uid);
-    }
-
     function couplePath(coupleId) {
       return /databases/$(database)/documents/couples/$(coupleId);
     }
@@ -30,19 +26,21 @@ service cloud.firestore {
       return /databases/$(database)/documents/dogfoodAllowedUsers/$(uid);
     }
 
+    function verifiedEmail(email) {
+      return request.auth.token.get('email_verified', false) == true &&
+        email is string && email.size() > 0 && !email.matches('.*[/].*');
+    }
+
+    function testerAllowed(uid, email) {
+      let grant = dogfoodUserAccessPath(uid);
+      // An explicit UID denial must win even if the email is approved.
+      return exists(grant) ? get(grant).data.enabled == true :
+        verifiedEmail(email) && exists(dogfoodAccessPath(email.lower())) &&
+        get(dogfoodAccessPath(email.lower())).data.enabled == true;
+    }
+
     function dogfoodAccessAllowed() {
-      return signedIn() &&
-        (
-          (
-            request.auth.token.email is string &&
-            exists(dogfoodAccessPath(request.auth.token.email)) &&
-            get(dogfoodAccessPath(request.auth.token.email)).data.enabled == true
-          ) ||
-          (
-            exists(dogfoodUserAccessPath(request.auth.uid)) &&
-            get(dogfoodUserAccessPath(request.auth.uid)).data.enabled == true
-          )
-        );
+      return signedIn() && testerAllowed(request.auth.uid, request.auth.token.get('email', ''));
     }
 
     function coupleActive(coupleId) {
@@ -51,7 +49,7 @@ service cloud.firestore {
     }
 
     function activeMember(coupleId) {
-      return signedIn() &&
+      return dogfoodAccessAllowed() &&
         coupleActive(coupleId) &&
         exists(memberPath(coupleId, request.auth.uid)) &&
         get(memberPath(coupleId, request.auth.uid)).data.removedAt == null;
@@ -60,6 +58,38 @@ service cloud.firestore {
     function owner(coupleId) {
       return activeMember(coupleId) &&
         get(memberPath(coupleId, request.auth.uid)).data.role == 'owner';
+    }
+
+    function newFamilyOwner(coupleId) {
+      return dogfoodAccessAllowed() && !exists(couplePath(coupleId)) &&
+        getAfter(couplePath(coupleId)).data.createdBy == request.auth.uid;
+    }
+
+    function unusedInvite(invite) {
+      return invite.usedAt == null && invite.usedBy == null && request.time < invite.expiresAt;
+    }
+
+    // Both documents must transition in this request. A historical usedBy is not a grant.
+    function acceptsInvite(coupleId, uid, codeId) {
+      let path = invitePath(coupleId, codeId);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      return uid == request.auth.uid && dogfoodAccessAllowed() && coupleActive(coupleId) &&
+        request.resource.data.keys().hasOnly(['uid','role','inviteCodeId','joinedAt','invitedBy','removedAt']) &&
+        request.resource.data.uid == uid && request.resource.data.role == 'member' &&
+        request.resource.data.removedAt == null && request.resource.data.joinedAt == request.time &&
+        request.resource.data.invitedBy == before.createdBy &&
+        unusedInvite(before) && after.usedBy == uid && after.usedAt == request.time;
+    }
+
+    function redeemInvite(coupleId, codeId) {
+      let member = memberPath(coupleId, request.auth.uid);
+      let after = getAfter(member).data;
+      return dogfoodAccessAllowed() && coupleActive(coupleId) && unusedInvite(resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedAt','usedBy']) &&
+        request.resource.data.usedAt == request.time && request.resource.data.usedBy == request.auth.uid &&
+        (!exists(member) || get(member).data.removedAt != null) &&
+        after.role == 'member' && after.inviteCodeId == codeId && after.removedAt == null;
     }
 
     function userProfileKeysOnly() {
@@ -75,7 +105,7 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow read: if signedIn() && uid == request.auth.uid;
+      allow get: if dogfoodAccessAllowed() && uid == request.auth.uid;
       allow create, update: if signedIn() &&
         dogfoodAccessAllowed() &&
         uid == request.auth.uid &&
@@ -85,7 +115,8 @@ service cloud.firestore {
     }
 
     match /dogfoodAllowedEmails/{email} {
-      allow get: if signedIn() && request.auth.token.email == email;
+      allow get: if signedIn() && verifiedEmail(request.auth.token.get('email', '')) &&
+        request.auth.token.email.lower() == email;
       allow list, create, update, delete: if false;
     }
 
@@ -101,44 +132,36 @@ service cloud.firestore {
         request.resource.data.createdBy == request.auth.uid &&
         request.resource.data.deletedAt == null;
       allow update: if activeMember(coupleId) &&
-        (
-          owner(coupleId) ||
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['deletedAt'])
-        );
+        request.resource.data.updatedBy == request.auth.uid &&
+        request.resource.data.updatedAt == request.time &&
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedBy','updatedAt','syncReceipts']) ||
+          (owner(coupleId) && request.resource.data.deletedAt == request.time &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['updatedBy','updatedAt','deletedAt'])));
       allow delete: if false;
 
       match /members/{uid} {
-        allow read: if activeMember(coupleId) ||
-          (
-            signedIn() &&
-            dogfoodAccessAllowed() &&
-            uid == request.auth.uid
-          );
-        allow create: if signedIn() &&
-          dogfoodAccessAllowed() &&
-          uid == request.auth.uid &&
-          request.resource.data.uid == request.auth.uid &&
-          (
-            (
-              request.resource.data.role == 'owner' &&
-              getAfter(couplePath(coupleId)).data.createdBy == request.auth.uid
-            ) ||
-            (
-              request.resource.data.role == 'member' &&
-              request.resource.data.inviteCodeId is string &&
-              getAfter(invitePath(coupleId, request.resource.data.inviteCodeId)).data.usedBy == request.auth.uid &&
-              getAfter(invitePath(coupleId, request.resource.data.inviteCodeId)).data.usedAt != null
-            )
-          );
+        allow get: if (dogfoodAccessAllowed() && uid == request.auth.uid) || activeMember(coupleId);
+        allow list: if activeMember(coupleId);
+        allow create: if signedIn() && uid == request.auth.uid && request.resource.data.uid == uid &&
+          ((request.resource.data.role == 'owner' && request.resource.data.removedAt == null &&
+            newFamilyOwner(coupleId)) ||
+           (request.resource.data.role == 'member' &&
+            acceptsInvite(coupleId, uid, request.resource.data.inviteCodeId)));
         allow update: if owner(coupleId) &&
-          request.resource.data.role == resource.data.role &&
-          request.resource.data.uid == resource.data.uid &&
+          (uid != request.auth.uid || getAfter(couplePath(coupleId)).data.deletedAt == request.time) &&
+          request.resource.data.removedAt == request.time &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['removedAt']);
+        allow update: if signedIn() && uid == request.auth.uid &&
+          resource.data.role == 'member' && resource.data.removedAt is timestamp &&
+          acceptsInvite(coupleId, uid, request.resource.data.inviteCodeId) &&
+          get(invitePath(coupleId, request.resource.data.inviteCodeId)).data.createdAt > resource.data.removedAt;
         allow delete: if false;
       }
 
       match /inviteCodes/{codeId} {
-        allow read: if activeMember(coupleId) || dogfoodAccessAllowed();
+        allow list: if owner(coupleId);
+        allow get: if owner(coupleId) ||
+          (dogfoodAccessAllowed() && coupleActive(coupleId) && unusedInvite(resource.data));
         allow create: if owner(coupleId) &&
           request.resource.data.keys().hasOnly([
             'codeHash',
@@ -149,23 +172,16 @@ service cloud.firestore {
             'usedBy'
           ]) &&
           request.resource.data.createdBy == request.auth.uid &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.expiresAt is timestamp &&
+          request.resource.data.expiresAt > request.time &&
+          request.resource.data.expiresAt <= request.time + duration.value(8, 'd') &&
+          request.resource.data.codeHash is string &&
+          request.resource.data.codeHash.matches('[0-9a-f]{64}') &&
+          codeId.matches('[0-9a-f]{24}') && request.resource.data.codeHash[0:24] == codeId &&
           request.resource.data.usedAt == null &&
           request.resource.data.usedBy == null;
-        allow update: if (
-          owner(coupleId) ||
-          (
-            signedIn() &&
-            dogfoodAccessAllowed() &&
-            resource.data.usedAt == null &&
-            resource.data.usedBy == null &&
-            request.time < resource.data.expiresAt &&
-            request.resource.data.codeHash == resource.data.codeHash &&
-            request.resource.data.createdBy == resource.data.createdBy &&
-            request.resource.data.expiresAt == resource.data.expiresAt &&
-            request.resource.data.usedBy == request.auth.uid &&
-            request.resource.data.usedAt != null
-          )
-        );
+        allow update: if signedIn() && redeemInvite(coupleId, codeId);
         allow delete: if owner(coupleId);
       }
 
@@ -189,7 +205,7 @@ service cloud.firestore {
           (
             activeMember(coupleId) ||
             (
-              getAfter(couplePath(coupleId)).data.createdBy == request.auth.uid &&
+              newFamilyOwner(coupleId) &&
               getAfter(memberPath(coupleId, request.auth.uid)).data.role == 'owner' &&
               getAfter(memberPath(coupleId, request.auth.uid)).data.removedAt == null
             )

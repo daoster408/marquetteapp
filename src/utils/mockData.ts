@@ -40,7 +40,7 @@ const generateCycle = (id: string, startDate: string, cycleLength: number, peakD
   return {
     id,
     startDate,
-    endDate: addDays(startDate, cycleLength),
+    endDate: addDays(startDate, cycleLength - 1),
     days,
     peakDay,
     cycleLength,

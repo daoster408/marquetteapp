@@ -1,18 +1,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AppState, View, ActivityIndicator, StyleSheet } from 'react-native';
-import * as LocalAuthentication from 'expo-local-authentication';
 import { StatusBar } from 'expo-status-bar';
-import { NavigationContainer } from '@react-navigation/native';
-import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { NavigationContainer, useNavigation } from '@react-navigation/native';
+import { createNativeStackNavigator, NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { Button, PaperProvider, MD3LightTheme, Text } from 'react-native-paper';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 
+import RecoveryScreen from './src/screens/RecoveryScreen';
 import AppErrorBoundary from './src/components/AppErrorBoundary';
 import { DogfoodVersion } from './src/components/DogfoodVersion';
 import {
-  AuthScreen,
   DashboardScreen,
   LogScreen,
   CalendarScreen,
@@ -42,6 +41,7 @@ const theme = {
 export type RootStackParamList = {
   Main: undefined;
   Log: undefined;
+  Recovery: undefined;
 };
 
 export type TabParamList = {
@@ -52,6 +52,12 @@ export type TabParamList = {
 };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
+
+// The stable 0.9.0 binary does not ship Google Sign-In.
+function AuthScreen() {
+  const SignIn = require('./src/screens/AuthScreen').default as typeof import('./src/screens/AuthScreen').default;
+  return <SignIn />;
+}
 const Tab = createBottomTabNavigator<TabParamList>();
 
 // Loading Screen
@@ -106,8 +112,17 @@ function AppLockScreen({
 }
 
 function SyncStatus() {
-  const { cloudMode, cloudUser, activeCoupleId, pendingEdits, retryCloudSync } = useCycleStore();
+  const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+  const { cloudMode, cloudUser, activeCoupleId, pendingEdits, retryCloudSync, getRecoveryEdits } = useCycleStore();
   const pending = pendingEdits.some(item => matchesScope(item, cloudUser?.uid, activeCoupleId));
+  if (!pending && getRecoveryEdits().length) {
+    return (
+      <Button compact icon="alert-circle-outline" textColor="#fff"
+        accessibilityLabel="Review edits that did not sync" onPress={() => navigation.navigate('Recovery')}>
+        Review
+      </Button>
+    );
+  }
   if (cloudMode !== 'cached' && !pending) return null;
   return (
     <Button
@@ -204,10 +219,8 @@ export default function App() {
     signOutUser,
     migrationCompletedCoupleIds,
     migrationDismissedCoupleIds,
-    pendingLocalMigration,
-    pendingMigrationCoupleId,
+    getPendingMigration,
     freshStartReview,
-    extensionOwnerUid,
     cloudUser,
     settings,
   } = useCycleStore();
@@ -251,6 +264,7 @@ export default function App() {
     setIsAppUnlocking(true);
     setAppLockError(null);
     try {
+      const LocalAuthentication = require('expo-local-authentication') as typeof import('expo-local-authentication');
       const result = await LocalAuthentication.authenticateAsync({
         promptMessage: 'Unlock Fidelis',
         cancelLabel: 'Cancel',
@@ -290,10 +304,8 @@ export default function App() {
   const showFreshStart = cloudMode === 'ready' && !!freshStartReview &&
     freshStartReview.uid === cloudUser?.uid && freshStartReview.coupleId === activeCoupleId;
   const shouldShowMigration = showFreshStart || (cloudMode === 'ready' &&
-    (!extensionOwnerUid || extensionOwnerUid === cloudUser?.uid) &&
-    (!pendingMigrationCoupleId || pendingMigrationCoupleId === activeCoupleId) &&
     shouldPromptForMigration(
-      pendingLocalMigration,
+      getPendingMigration(),
       activeCoupleId,
       migrationDismissedCoupleIds,
       migrationCompletedCoupleIds
@@ -352,6 +364,7 @@ export default function App() {
                     presentation: 'modal',
                   }}
                 />
+                <Stack.Screen name="Recovery" component={RecoveryScreen} options={{ title: 'Saved edits' }} />
               </Stack.Navigator>
             </NavigationContainer>
           )}

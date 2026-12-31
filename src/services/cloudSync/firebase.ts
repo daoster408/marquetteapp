@@ -1,4 +1,5 @@
 import Constants from 'expo-constants';
+import { isDogfoodBuild } from '../../appVariant';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { FirebaseApp, getApp, getApps, initializeApp } from 'firebase/app';
 import { Auth, initializeAuth, Persistence } from 'firebase/auth';
@@ -19,6 +20,7 @@ interface FirebaseExtraConfig {
 }
 
 function getExtraConfig(): FirebaseExtraConfig {
+  if (!isDogfoodBuild()) return {};
   return (Constants.expoConfig?.extra?.firebase || {}) as FirebaseExtraConfig;
 }
 
@@ -53,9 +55,7 @@ export function getGoogleAuthConfig() {
   };
 }
 
-export function isDogfoodBuild(): boolean {
-  return Constants.expoConfig?.extra?.appVariant === 'dogfood';
-}
+export { isDogfoodBuild };
 
 export function getDogfoodAllowedEmails(): string[] {
   return parseDogfoodAllowedEmails(getExtraConfig().dogfoodAllowedEmails);

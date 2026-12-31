@@ -125,7 +125,11 @@ export default function HistoryScreen({ navigation }: Props) {
           {
             text: 'Delete',
             style: 'destructive',
-            onPress: () => deleteCompletedCycle(item.id),
+            onPress: () => {
+              if (!deleteCompletedCycle(item.id, item)) {
+                Alert.alert('Cycle not deleted', 'The chart changed. Review the cycle before trying again.');
+              }
+            },
           },
         ]
       );

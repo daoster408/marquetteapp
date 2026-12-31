@@ -1,9 +1,11 @@
+import { ChartConflictError, overlayEdits, PendingEdit } from '../services/cloudSync/edits';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { initializeAppStore, useCycleStore } from '../store';
+import { captureImportTarget, initializeAppStore, useCycleStore } from '../store';
 import { firestoreCycleRepository } from '../services/cloudSync/firestoreRepository';
 import { SessionReadError } from '../services/cloudSync/repository';
 import { CloudUser, CloudWorkspaceData, Cycle } from '../types';
 
+jest.mock('../appVariant', () => ({ isDogfoodInstall: () => true, isDogfoodBuild: () => true }));
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock')
 );
@@ -192,6 +194,114 @@ describe('cloud lifecycle regression tests', () => {
   });
 
   const offline = Object.assign(new Error('No connection'), { code: 'unavailable' });
+  it('rechecks automatic eligibility locally and preserves a remote log after reconnect', async () => {
+    jest.setSystemTime(new Date(2026, 0, 2, 12));
+    const source: Cycle = { ...cycle, days: [{ date: cycle.startDate, cycleDay: 1, reading: 'peak' }] };
+    ready([source]);
+    workspaceFailed(offline);
+    const state = useCycleStore.getState();
+    expect(state.recordAutoPeak()).toBe(true);
+    expect(state.recordAutoPeak()).toBe(false);
+    expect(useCycleStore.getState().pendingEdits).toHaveLength(1);
+    expect(useCycleStore.getState().pendingEdits[0].edit).toMatchObject({ source: 'automatic' });
+    await jest.advanceTimersByTimeAsync(0);
+    state.retryCloudSync();
+    const manual = { date: '2026-01-02', cycleDay: 2, reading: 'low' as const, notes: 'Example' };
+    ready([{ ...source, days: [...source.days, manual] }]);
+    expect(state.getTodaysLog()).toEqual(manual);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(state.getTodaysLog()).toEqual(manual);
+    expect(useCycleStore.getState().pendingEdits).toEqual([]);
+    expect(state.getRecoveryEdits()).toEqual([]);
+    expect(state.recordAutoPeak()).toBe(false);
+  });
+
+  it('keeps a manual entry visible when a 2C automatic entry is still pending', () => {
+    const manual = { date: '2026-01-02', cycleDay: 2, reading: 'low' as const, notes: 'Manual', intercourse: true };
+    const remote: Cycle = { ...cycle, days: [
+      { date: cycle.startDate, cycleDay: 1, reading: 'peak' }, manual,
+    ] };
+    const pending: PendingEdit = {
+      id: 'auto', uid: user.uid, deviceId: 'phone', coupleId: 'family',
+      edit: { kind: 'day', field: 'log', cycleId: cycle.id, day: {
+        date: manual.date, cycleDay: 2, reading: 'peak', notes: 'Auto-recorded 2nd Peak', isAutoPeak: true,
+      } },
+    };
+    const overlay = overlayEdits([remote], workspace.settings, [pending]);
+    expect(overlay.cycles).toEqual([remote]);
+  });
+
+  it('splits a pending rollover only once, retaining later edits on the new cycle', () => {
+    const source: Cycle = { ...cycle, days: [{ date: '2026-01-04', cycleDay: 4, reading: 'high' }] };
+    const pending: PendingEdit = { uid: 'owner', coupleId: 'family', id: 'change', deviceId: 'device',
+      edit: { kind: 'add', cycle: { ...cycle, id: 'next', startDate: '2026-01-03' },
+        closing: { id: cycle.id, endDate: '2026-01-02' } } };
+    const applied = overlayEdits([source], workspace.settings, [pending]);
+    expect(applied.cycles[0].days).toEqual([]);
+    expect(applied.cycles[1].days).toEqual([{ ...source.days[0], cycleDay: 2 }]);
+    const newer: Cycle = { ...applied.cycles[1], days: [{ ...applied.cycles[1].days[0], notes: 'Newer' }] };
+    const replayed = overlayEdits([applied.cycles[0], newer], workspace.settings, [pending]);
+    expect(replayed.cycles).toEqual([applied.cycles[0], newer]);
+  });
+
+  it('keeps dependent offline changes for review and resumes unrelated uploads', async () => {
+    ready();
+    workspaceFailed(offline);
+    const state = useCycleStore.getState();
+    state.startNewCycle('2026-01-02');
+    state.logDayForDate('2026-01-03', 'low', undefined, 'Example');
+    state.startNewCycle('2026-01-04');
+    state.toggleIntercourse('2026-01-05');
+    state.updateSettings({ intention: 'TTC' });
+    await jest.advanceTimersByTimeAsync(0);
+    repository.commitEdit.mockRejectedValueOnce(new ChartConflictError());
+    state.retryCloudSync();
+    const remote = [{ ...cycle, id: 'remote' }];
+    ready(remote);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(repository.commitEdit.mock.calls.map(([change]) => change.edit.kind)).toEqual(['add', 'settings']);
+    expect(useCycleStore.getState()).toMatchObject({ cloudMode: 'ready', cycles: remote, pendingEdits: [] });
+    expect(state.getRecoveryEdits().map(item => item.edit.kind)).toEqual(['add', 'day', 'add', 'day']);
+    expect(state.getRecoveryEdits()[1].edit).toMatchObject({ day: { notes: 'Example' } });
+    state.retryCloudSync();
+    ready(remote);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(repository.commitEdit).toHaveBeenCalledTimes(2);
+  });
+
+  it('persists conflicts privately and dismisses only reviewed edits for the verified account and family', async () => {
+    ready();
+    repository.commitEdit.mockRejectedValueOnce(new ChartConflictError());
+    const state = useCycleStore.getState();
+    state.logDayForDate('2026-01-02', 'high');
+    await jest.advanceTimersByTimeAsync(0);
+    const [copy] = state.getRecoveryEdits();
+    expect(copy.edit.kind).toBe('day');
+    expect(useCycleStore.getState().cycles).toEqual([cycle]);
+    const saved = await AsyncStorage.getItem('marquette-storage');
+    useCycleStore.setState(initialState, true);
+    await AsyncStorage.setItem('marquette-storage', saved!);
+    await useCycleStore.persist.rehydrate();
+    state.retryCloudSync();
+    expect(state.getRecoveryEdits()).toEqual([]);
+    authChanged({ ...user, uid: 'other' });
+    workspaceChanged({ ...workspace, members: [{ uid: 'other', role: 'member' }] });
+    expect(state.getRecoveryEdits()).toEqual([]);
+    state.dismissRecovery([copy.id]);
+    authChanged({ ...user, activeCoupleId: 'another' });
+    workspaceChanged({ ...workspace, couple: { id: 'another', createdBy: 'owner' } });
+    expect(state.getRecoveryEdits()).toEqual([]);
+    authChanged(null);
+    expect(state.getRecoveryEdits()).toEqual([]);
+    ready();
+    expect(state.getRecoveryEdits()).toEqual([copy]);
+    state.dismissRecovery(['unrelated']);
+    expect(state.getRecoveryEdits()).toEqual([copy]);
+    state.dismissRecovery([copy.id]);
+    expect(state.getRecoveryEdits()).toEqual([]);
+    expect(repository.commitEdit).toHaveBeenCalledTimes(1);
+  });
+
   it('locks on a failed identity recheck, retaining the chart for a verified retry only', () => {
     ready();
     workspaceFailed(offline);
@@ -377,10 +487,73 @@ describe('cloud lifecycle regression tests', () => {
     expect(repository.uploadMigration).not.toHaveBeenCalled();
   });
 
+  it('does not let another account in the same empty family confirm a staged backup', async () => {
+    ready([]);
+    const state = useCycleStore.getState();
+    state.restoreBackupData(review.backup);
+    await state.signOutUser();
+    expect(state.getPendingMigration()).toBeNull();
+    authChanged({ uid: 'other', activeCoupleId: 'family' });
+    workspaceChanged({ ...workspace, cycles: [], members: [{ uid: 'other', role: 'member' }] });
+    expect(state.getPendingMigration()).toBeNull();
+    state.dismissLocalMigration();
+    await state.uploadLocalDataToCloud();
+    expect(repository.uploadMigration).not.toHaveBeenCalled();
+    ready([]);
+    expect(state.getPendingMigration()?.currentCycleId).toBe(review.backup.currentCycleId);
+    await state.uploadLocalDataToCloud();
+    expect(repository.uploadMigration).toHaveBeenCalledWith('family', user, expect.any(Object), []);
+  });
+
+  it('rejects a file picker result after the account changes', () => {
+    ready([]);
+    const target = captureImportTarget();
+    authChanged({ uid: 'other', activeCoupleId: 'family' });
+    workspaceChanged({ ...workspace, cycles: [], members: [{ uid: 'other', role: 'member' }] });
+    expect(() => target().restoreBackupData(review.backup)).toThrow('account or family changed');
+    expect(useCycleStore.getState().pendingLocalMigration).toBeNull();
+  });
+
+  it('binds pre-sign-in local history at the first verified family snapshot only', async () => {
+    const state = useCycleStore.getState();
+    useCycleStore.setState({ cycles: [cycle], currentCycleId: cycle.id, cycleDataSource: 'local' });
+    state.retryCloudSync();
+    expect(state.getPendingMigration()).toBeNull();
+    ready([]);
+    expect(state.getPendingMigration()?.cycles).toEqual([cycle]);
+    authChanged({ uid: user.uid, activeCoupleId: 'another' });
+    workspaceChanged({ ...workspace, couple: { id: 'another', createdBy: user.uid }, cycles: [] });
+    expect(state.getPendingMigration()).toBeNull();
+    await state.uploadLocalDataToCloud();
+    expect(repository.uploadMigration).not.toHaveBeenCalled();
+  });
+
+  it('does not assign an unowned 2C import to the person who next opens the app', async () => {
+    const state = useCycleStore.getState();
+    await AsyncStorage.setItem('marquette-storage', JSON.stringify({ version: 0, state: {
+      cycleDataSource: 'cloud', pendingLocalMigration: review.backup, pendingMigrationCoupleId: 'family',
+      extensionOwnerUid: null,
+    } }));
+    await useCycleStore.persist.rehydrate();
+    ready([]);
+    expect(state.getPendingMigration()).toBeNull();
+    await state.uploadLocalDataToCloud();
+    expect(repository.uploadMigration).not.toHaveBeenCalled();
+    state.restoreBackupData(review.backup);
+    expect(state.getPendingMigration()).not.toBeNull();
+  });
+
   it('persists pending imports and dismissal decisions across hydration', async () => {
     ready([]);
     useCycleStore.getState().restoreBackupData({ cycles: [cycle], currentCycleId: cycle.id, settings: initialState.settings });
+    const stored = await AsyncStorage.getItem('marquette-storage');
+    useCycleStore.setState(initialState, true);
+    await AsyncStorage.setItem('marquette-storage', stored!);
     await useCycleStore.persist.rehydrate();
+    expect(useCycleStore.getState().getPendingMigration()).toBeNull();
+    ready([]);
+    expect(useCycleStore.getState().getPendingMigration()?.currentCycleId).toBe(cycle.id);
+    expect(useCycleStore.getState().pendingMigrationUid).toBe(user.uid);
     expect(useCycleStore.getState().pendingLocalMigration?.cycles).toHaveLength(1);
     expect(useCycleStore.getState().pendingMigrationCoupleId).toBe('family');
     useCycleStore.getState().dismissLocalMigration();

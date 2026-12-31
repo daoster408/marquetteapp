@@ -1,7 +1,7 @@
 import { Alert } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
-import { useCycleStore } from '../store';
+import { captureImportTarget, useCycleStore } from '../store';
 import { Cycle, DayLog, MonitorReading } from '../types';
 import { generateId, getCycleDay } from './marquetteAlgorithm';
 
@@ -104,7 +104,7 @@ export const parseCSVData = (csvContent: string): { cycles: Cycle[]; currentCycl
 };
 
 export const importCyclesFromUserCSV = async () => {
-  const { importCyclesFromCSV } = useCycleStore.getState();
+  const target = captureImportTarget();
 
   try {
     const result = await DocumentPicker.getDocumentAsync({
@@ -133,7 +133,7 @@ export const importCyclesFromUserCSV = async () => {
           text: 'Import',
           onPress: () => {
             try {
-              importCyclesFromCSV(csvContent);
+              target().importCyclesFromCSV(csvContent);
               Alert.alert('CSV Import', useCycleStore.getState().cloudMode === 'ready'
                 ? 'CSV ready for upload confirmation. Nothing has been uploaded yet.'
                 : 'CSV data imported.');

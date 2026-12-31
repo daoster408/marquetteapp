@@ -82,7 +82,10 @@ export default function AddPastCycleModal({ visible, onDismiss }: AddPastCycleMo
       days: [], // No daily readings for simplified history
     };
 
-    addCompletedCycle(newCycle);
+    if (!addCompletedCycle(newCycle)) {
+      Alert.alert('Cannot add cycle', 'Check that the dates are not in the future or overlapping an existing cycle.');
+      return;
+    }
 
     Alert.alert('Success', 'Past cycle added successfully!');
     onDismiss();

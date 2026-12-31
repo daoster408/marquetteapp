@@ -5,10 +5,14 @@
   },
   "build": {
     "development": {
+      "environment": "development",
+      "env": { "APP_VARIANT": "stable" },
       "developmentClient": true,
       "distribution": "internal"
     },
     "preview": {
+      "environment": "development",
+      "env": { "APP_VARIANT": "stable" },
       "distribution": "internal",
       "channel": "preview"
     },
@@ -36,6 +40,8 @@
       }
     },
     "production": {
+      "environment": "production",
+      "env": { "APP_VARIANT": "stable" },
       "autoIncrement": true,
       "channel": "production"
     }

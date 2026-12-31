@@ -54,16 +54,18 @@ function ImportScreen() {
     cloudError,
     cycles,
     dismissLocalMigration,
-    pendingLocalMigration,
+    getPendingMigration,
     extensionOwnerUid,
     isCurrentUserOwner,
     uploadLocalDataToCloud,
   } = useCycleStore();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const pendingLocalMigration = getPendingMigration();
+  if (!pendingLocalMigration) return null;
   const hasCloudCycles = cycles.length > 0;
-  const localCycleCount = pendingLocalMigration?.cycles.length || 0;
+  const localCycleCount = pendingLocalMigration.cycles.length;
   let plan: ReturnType<typeof reviewExtension> | undefined;
-  if (pendingLocalMigration && extensionOwnerUid && hasCloudCycles && isCurrentUserOwner()) {
+  if (extensionOwnerUid && hasCloudCycles && isCurrentUserOwner()) {
     try {
       plan = reviewExtension(pendingLocalMigration.cycles, cycles);
     } catch {

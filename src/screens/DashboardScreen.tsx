@@ -26,7 +26,7 @@ export default function DashboardScreen({ navigation }: Props) {
     getTodaysLog,
     settings,
     startNewCycle,
-    logDay,
+    recordAutoPeak,
   } = useCycleStore();
 
   const [showDatePicker, setShowDatePicker] = useState(false);
@@ -61,9 +61,25 @@ export default function DashboardScreen({ navigation }: Props) {
   // Handle auto-peak recording
   React.useEffect(() => {
     if (needsAutoPeak && !todaysLog) {
-      logDay('peak', undefined, 'Auto-recorded 2nd Peak');
+      recordAutoPeak();
     }
-  }, [needsAutoPeak, todaysLog]);
+  }, [needsAutoPeak, todaysLog, recordAutoPeak]);
+
+  const startOn = (date = getTodayISO()) => {
+    const start = () => {
+      const latest = getCurrentCycle();
+      if (latest?.id !== currentCycle?.id || (latest?.days.filter(day => day.date >= date).length ?? 0) !== count) {
+        Alert.alert('Chart changed', 'Review the current cycle before starting another.');
+        return;
+      }
+      if (!startNewCycle(date)) Alert.alert('Cannot start cycle', 'Choose a date after the last cycle start that does not overlap history.');
+    };
+    const count = currentCycle?.days.filter(day => day.date >= date).length ?? 0;
+    if (!count) return start();
+    Alert.alert('Move entries to the new cycle?',
+      `Entries on or after ${date}: ${count}. Their dates will stay the same and cycle days will be renumbered.`,
+      [{ text: 'Cancel', style: 'cancel' }, { text: 'Move and start', onPress: start }]);
+  };
 
   const handleStartCyclePress = () => {
     Alert.alert(
@@ -74,7 +90,7 @@ export default function DashboardScreen({ navigation }: Props) {
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Pick Date', onPress: () => setShowDatePicker(true) },
-        { text: 'Start Today', onPress: () => startNewCycle() },
+        { text: 'Start Today', onPress: () => startOn() },
       ]
     );
   };
@@ -90,7 +106,7 @@ export default function DashboardScreen({ navigation }: Props) {
       const day = String(selectedDate.getDate()).padStart(2, '0');
       const dateString = `${year}-${month}-${day}`;
       
-      startNewCycle(dateString);
+      startOn(dateString);
     }
   };
 

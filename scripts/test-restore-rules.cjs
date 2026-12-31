@@ -1,6 +1,6 @@
 const { readFileSync } = require('node:fs');
 const { initializeTestEnvironment, assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
-const { doc, getDoc, setDoc, writeBatch, setLogLevel } = require('firebase/firestore');
+const { doc, getDoc, setDoc, writeBatch, setLogLevel, serverTimestamp } = require('firebase/firestore');
 const assert = require('node:assert/strict');
 
 async function run() {
@@ -18,6 +18,7 @@ async function run() {
       const db = context.firestore();
       await setDoc(doc(db, family), { createdBy: 'owner', deletedAt: null });
       for (const uid of ['owner', 'member', 'removed']) {
+        await setDoc(doc(db, 'dogfoodAllowedUsers', uid), { enabled: true });
         await setDoc(doc(db, family, 'members', uid), {
           uid, role: uid === 'owner' ? 'owner' : 'member', removedAt: uid === 'removed' ? new Date() : null,
         });
@@ -25,21 +26,21 @@ async function run() {
       await setDoc(doc(db, source), { isComplete: false, days: [] });
     });
 
-    const replace = db => {
+    const replace = (db, uid) => {
       const batch = writeBatch(db);
       batch.set(doc(db, target), { isComplete: false, days: [] });
       batch.delete(doc(db, source));
-      batch.update(doc(db, family), { updatedAt: new Date() });
+      batch.update(doc(db, family), { updatedBy: uid, updatedAt: serverTimestamp() });
       return batch.commit();
     };
     const owner = env.authenticatedContext('owner').firestore();
     for (const uid of ['member', 'removed', 'outsider']) {
-      await assertFails(replace(env.authenticatedContext(uid).firestore()));
+      await assertFails(replace(env.authenticatedContext(uid).firestore(), uid));
     }
-    await assertFails(replace(env.unauthenticatedContext().firestore()));
+    await assertFails(replace(env.unauthenticatedContext().firestore(), 'anonymous'));
     assert.equal((await getDoc(doc(owner, source))).exists(), true);
     assert.equal((await getDoc(doc(owner, target))).exists(), false);
-    await assertSucceeds(replace(owner));
+    await assertSucceeds(replace(owner, 'owner'));
     assert.equal((await getDoc(doc(owner, source))).exists(), false);
     assert.equal((await getDoc(doc(owner, target))).exists(), true);
     console.log('Open-cycle replacement rules passed.');

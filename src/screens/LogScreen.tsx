@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, StyleSheet, ScrollView, Platform, Modal, TouchableOpacity } from 'react-native';
+import { Alert, View, StyleSheet, ScrollView, Platform, Modal, TouchableOpacity } from 'react-native';
 import {
   Text,
   Card,
@@ -16,7 +16,12 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { useCycleStore } from '../store';
 import { getTodayISO, getCycleDay, parseISODateLocal } from '../utils/marquetteAlgorithm';
 import { COLORS, STRINGS } from '../constants';
-import { MonitorReading, BleedingLevel } from '../types';
+import { DayLog, MonitorReading, BleedingLevel } from '../types';
+
+// The independent checkmark is not part of the editable log draft.
+function draftSource(cycleId?: string, log?: DayLog) {
+  return JSON.stringify([cycleId, log?.reading, log?.bleeding, log?.notes, log?.isMonitorReset, log?.isAutoPeak]);
+}
 
 interface Props {
   navigation: any;
@@ -65,9 +70,15 @@ export default function LogScreen({ navigation }: Props) {
   const [showSnackbar, setShowSnackbar] = useState(false);
   const [snackbarMessage, setSnackbarMessage] = useState('');
 
-  // Update form and expansion defaults when date changes
+  const draft = React.useRef<{ date: string; source: string } | null>(null);
+  const beginEdit = () => {
+    draft.current ??= { date: selectedDateISO, source: draftSource(currentCycle?.id, existingLog) };
+  };
+
   React.useEffect(() => {
-    const log = currentCycle?.days.find(d => d.date === selectedDateISO);
+    if (draft.current?.date === selectedDateISO) return;
+    draft.current = null;
+    const log = existingLog;
     setSelectedReading(log?.reading || 'none');
     setSelectedBleeding(log?.bleeding || 'none');
     setNotes(log?.notes || '');
@@ -82,7 +93,8 @@ export default function LogScreen({ navigation }: Props) {
         setIsMonitorExpanded(true);
       }
     }
-  }, [selectedDateISO, currentCycle, selectedCycleDay]);
+  }, [selectedDateISO, currentCycle?.id, selectedCycleDay, existingLog?.reading,
+    existingLog?.notes, existingLog?.bleeding]);
 
   const handleDateChange = (event: any, date?: Date) => {
     if (Platform.OS === 'android') {
@@ -93,13 +105,20 @@ export default function LogScreen({ navigation }: Props) {
     }
   };
 
-  const handleSave = () => {
-    logDayForDate(
+  const showDateError = () => Alert.alert('Entry not saved', 'Select a date in the current cycle, no later than today.');
+  const save = (source: string) => {
+    const latest = getCurrentCycle();
+    if (source !== draftSource(latest?.id, latest?.days.find(day => day.date === selectedDateISO))) {
+      Alert.alert('Chart changed', 'Your draft is still here. Review this date before saving again.');
+      return;
+    }
+    if (!logDayForDate(
       selectedDateISO, 
       selectedReading, 
       selectedBleeding, 
       notes.trim() || undefined
-    );
+    )) return showDateError();
+    draft.current = null;
     setSnackbarMessage('Log saved successfully!');
     setShowSnackbar(true);
     setTimeout(() => {
@@ -107,8 +126,21 @@ export default function LogScreen({ navigation }: Props) {
     }, 1000);
   };
 
+  const handleSave = () => {
+    const source = draftSource(currentCycle?.id, existingLog);
+    if (draft.current && draft.current.source !== source) {
+      Alert.alert('This entry changed', 'Replace the latest reading, bleeding and notes for this date with your draft?', [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Replace entry', onPress: () => save(source) },
+      ]);
+      return;
+    }
+    save(source);
+  };
+
   const handleMonitorReset = () => {
-    markMonitorReset(selectedDateISO);
+    if (!markMonitorReset(selectedDateISO)) return showDateError();
+    draft.current = null;
     setSnackbarMessage('Monitor reset recorded.');
     setShowSnackbar(true);
   };
@@ -148,7 +180,7 @@ export default function LogScreen({ navigation }: Props) {
     return (
       <TouchableOpacity 
         style={[styles.bleedingOption, isSelected && styles.bleedingOptionSelected]}
-        onPress={() => setSelectedBleeding(level)}
+        onPress={() => { beginEdit(); setSelectedBleeding(level); }}
       >
         <Text style={{ fontSize: 24 }}>{icon}</Text>
       </TouchableOpacity>
@@ -186,7 +218,7 @@ export default function LogScreen({ navigation }: Props) {
 
           {/* Date Pickers */}
           {showDatePicker && Platform.OS === 'android' && (
-            <DateTimePicker value={selectedDate} mode="date" display="default" onChange={handleDateChange} minimumDate={minDate} />
+            <DateTimePicker value={selectedDate} mode="date" display="default" onChange={handleDateChange} minimumDate={minDate} maximumDate={today} />
           )}
           {Platform.OS === 'ios' && (
             <Modal visible={showDatePicker} transparent={true} animationType="slide" onRequestClose={() => setShowDatePicker(false)}>
@@ -196,7 +228,7 @@ export default function LogScreen({ navigation }: Props) {
                     <Button onPress={() => setShowDatePicker(false)}>Cancel</Button>
                     <Button onPress={() => setShowDatePicker(false)} mode="text">Done</Button>
                   </View>
-                  <DateTimePicker value={selectedDate} mode="date" display="spinner" onChange={handleDateChange} minimumDate={minDate} textColor="black" />
+                  <DateTimePicker value={selectedDate} mode="date" display="spinner" onChange={handleDateChange} minimumDate={minDate} maximumDate={today} textColor="black" />
                 </View>
               </View>
             </Modal>
@@ -247,7 +279,7 @@ export default function LogScreen({ navigation }: Props) {
           <Card.Content>
             <SegmentedButtons
               value={selectedReading}
-              onValueChange={(value) => setSelectedReading(value as MonitorReading)}
+              onValueChange={value => { beginEdit(); setSelectedReading(value as MonitorReading); }}
               buttons={readingOptions}
               style={styles.segmentedButtons}
             />
@@ -273,7 +305,7 @@ export default function LogScreen({ navigation }: Props) {
           right={() => (
             <Switch
               value={existingLog?.intercourse || false}
-              onValueChange={() => toggleIntercourse(selectedDateISO)}
+              onValueChange={() => { if (!toggleIntercourse(selectedDateISO)) showDateError(); }}
               color={COLORS.primary}
             />
           )}
@@ -289,7 +321,7 @@ export default function LogScreen({ navigation }: Props) {
             mode="outlined"
             placeholder="Add notes..."
             value={notes}
-            onChangeText={setNotes}
+            onChangeText={value => { beginEdit(); setNotes(value); }}
             multiline
             numberOfLines={3}
             style={styles.notesInput}

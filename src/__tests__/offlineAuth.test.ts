@@ -3,6 +3,7 @@ import { deleteApp, initializeApp } from 'firebase/app';
 import { deferOfflineRestore, getFirebaseServices } from '../services/cloudSync/firebase';
 import { SessionReadError } from '../services/cloudSync/repository';
 
+jest.mock('../appVariant', () => ({ isDogfoodBuild: () => true }));
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock')
 );

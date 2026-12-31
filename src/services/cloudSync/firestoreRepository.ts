@@ -1,3 +1,4 @@
+import '../../polyfills/crypto';
 import {
   createUserWithEmailAndPassword,
   GoogleAuthProvider,
@@ -26,14 +27,15 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import { AppSettings, CloudUser, CloudWorkspaceData, CoupleMember, CoupleWorkspace, Cycle, MigrationSnapshot, SharedAppSettings } from '../../types';
-import { normalizeCycleData } from '../../utils/cycleData';
+import { containsDate, normalizeCycleData, overlaps, splitCycle, validateHistory } from '../../utils/cycleData';
+import { getCycleDay } from '../../utils/marquetteAlgorithm';
 import { isEmailInDogfoodAllowlist, normalizeDogfoodAccessEmail } from './access';
 import { createInviteCode as createRawInviteCode, hashInviteSecret, parseInviteCode } from './inviteCodes';
 import { deferOfflineRestore, getDogfoodAllowedEmails, getFirebaseServices, isDogfoodBuild, isFirebaseConfigured, isGoogleConfigured } from './firebase';
 import { AuthCredentials, CloudRepository, SessionReadError } from './repository';
 import { reviewExtension, sameCycle, toSharedSettings, validateFreshStart } from './migration';
 import { dayLogToFirestore } from './serialization';
-import { applyDay, isTransient } from './edits';
+import { applyDay, ChartConflictError, isAutomaticEntry, isTransient } from './edits';
 
 const DOGFOOD_ACCESS_ERROR =
   'This dogfood build is limited to approved testers. Ask the family chart owner to add this account to the Firebase dogfood allowlist.';
@@ -109,7 +111,7 @@ function cycleToFirestore(cycle: Cycle, uid: string) {
   };
 }
 
-async function assertDogfoodAccess(email?: string | null, uid?: string | null): Promise<void> {
+async function assertDogfoodAccess({ email, uid, emailVerified }: User): Promise<void> {
   if (!isDogfoodBuild()) return;
 
   const normalizedEmail = normalizeDogfoodAccessEmail(email);
@@ -123,13 +125,13 @@ async function assertDogfoodAccess(email?: string | null, uid?: string | null): 
   }
 
   const { db } = getFirebaseServices();
-  if (uid) {
-    const uidAccessSnapshot = await getDocFromServer(doc(db, 'dogfoodAllowedUsers', uid));
-    if (uidAccessSnapshot.exists() && uidAccessSnapshot.data().enabled === true) {
-      return;
-    }
+  const uidAccessSnapshot = await getDocFromServer(doc(db, 'dogfoodAllowedUsers', uid));
+  if (uidAccessSnapshot.exists()) {
+    if (uidAccessSnapshot.data().enabled !== true) throw new Error(DOGFOOD_ACCESS_ERROR);
+    return;
   }
 
+  if (emailVerified !== true) throw new Error(DOGFOOD_ACCESS_ERROR);
   const accessSnapshot = await getDocFromServer(doc(db, 'dogfoodAllowedEmails', normalizedEmail));
   if (!accessSnapshot.exists() || accessSnapshot.data().enabled !== true) {
     throw new Error(DOGFOOD_ACCESS_ERROR);
@@ -150,6 +152,13 @@ async function ensureUserProfile(user: User): Promise<CloudUser> {
   const userRef = doc(db, 'users', user.uid);
   const existing = await getDocFromServer(userRef);
   const existingData = existing.exists() ? (existing.data() as Partial<CloudUser>) : null;
+  const profile = toCloudUser(user, existingData);
+  if (profile.activeCoupleId) {
+    // Removal leaves a tombstone. Don't retry a denied chart forever or write a
+    // stale family selection over a concurrent join from a second phone.
+    const member = await getDocFromServer(doc(db, 'couples', profile.activeCoupleId, 'members', user.uid));
+    if (!member.exists() || member.data().removedAt !== null) profile.activeCoupleId = null;
+  }
 
   await setDoc(userRef, {
     uid: user.uid,
@@ -161,7 +170,7 @@ async function ensureUserProfile(user: User): Promise<CloudUser> {
     lastSignedInAt: serverTimestamp(),
   }, { merge: true });
 
-  return toCloudUser(user, existingData);
+  return profile;
 }
 
 export const firestoreCycleRepository: CloudRepository = {
@@ -191,7 +200,7 @@ export const firestoreCycleRepository: CloudRepository = {
 
       onRestoring?.(user.uid);
       try {
-        await assertDogfoodAccess(user.email, user.uid);
+        await assertDogfoodAccess(user);
         const profile = await ensureUserProfile(user);
         if (currentGeneration === generation) onChange(profile);
       } catch (error) {
@@ -358,10 +367,15 @@ export const firestoreCycleRepository: CloudRepository = {
     if (!snapshot.cycles.length || snapshot.cycles.length > 450) {
       throw new Error('Upload requires between 1 and 450 cycles. Your backup has not been changed.');
     }
+    validateHistory(snapshot.cycles, snapshot.currentCycleId);
     const plan = reviewExtension(snapshot.cycles, reviewed);
     if (!plan.writes.length) throw new Error('Your family chart is already up to date.');
     const coupleRef = doc(db, 'couples', coupleId);
+    const stale = new Error('The account, family or chart changed. Check the latest chart before importing again.');
     await runTransaction(db, async transaction => {
+      if (auth.currentUser?.uid !== user.uid) throw stale;
+      const profile = await transaction.get(doc(db, 'users', user.uid));
+      if (!profile.exists() || profile.data().activeCoupleId !== coupleId) throw stale;
       const couple = await transaction.get(coupleRef);
       if (!couple.exists() || couple.data().deletedAt) {
         throw new Error('This family chart is not available.');
@@ -370,7 +384,6 @@ export const firestoreCycleRepository: CloudRepository = {
       // changes retry this check. Read each target too, including for older clients.
       const existing = await getDocsFromServer(collection(db, 'couples', coupleId, 'cycles'));
       const previous = new Map(reviewed.map(cycle => [cycle.id, cycle]));
-      const stale = new Error('The family chart changed. Check the latest chart before importing again.');
       if (reviewed.length) {
         const owner = await transaction.get(doc(db, 'couples', coupleId, 'members', user.uid));
         if (!owner.exists() || owner.data().role !== 'owner' || owner.data().removedAt ||
@@ -472,41 +485,61 @@ export const firestoreCycleRepository: CloudRepository = {
       // One opaque receipt per installation. A restart between commit and
       // local acknowledgement must not replay an edit over a newer spouse edit.
       if (family.data().syncReceipts?.[deviceId] === id) return;
-      const conflict = new Error('The family chart changed. Review your local backup before retrying.');
+      const conflict = new ChartConflictError();
       const metadata = { updatedBy: uid, updatedAt: serverTimestamp() };
       if (edit.kind === 'settings') {
         tx.set(doc(db, 'couples', coupleId, 'settings', 'app'), {
           ...edit.values, ...metadata,
         }, { merge: true });
       } else if (edit.kind === 'add') {
+        let incoming = edit.cycle;
+        try {
+          validateHistory([incoming]);
+        } catch {
+          throw conflict;
+        }
         const target = cycleRef(edit.cycle.id);
         if ((await tx.get(target)).exists()) throw conflict;
         if (edit.closing) {
           const previous = cycleRef(edit.closing.id);
           const existing = await tx.get(previous);
           if (!existing.exists() || existing.data().isComplete) throw conflict;
-          const completed = normalizeCycleData({
-            ...toCycle(edit.closing.id, existing.data()), endDate: edit.closing.endDate, isComplete: true,
-          });
-          tx.update(previous, cycleToFirestore(completed, uid));
-        } else if (!edit.cycle.isComplete) {
+          const source = toCycle(edit.closing.id, existing.data());
+          if (incoming.isComplete || incoming.days.length || source.startDate >= incoming.startDate) throw conflict;
+          const { closed, opened } = splitCycle(source, incoming);
+          if (closed.endDate !== edit.closing.endDate) throw conflict;
+          try {
+            validateHistory([closed, opened], opened.id);
+          } catch {
+            throw conflict;
+          }
+          incoming = opened;
+          tx.update(previous, cycleToFirestore(closed, uid));
+        } else {
           const current = await getDocsFromServer(collection(db, 'couples', coupleId, 'cycles'));
-          if (current.docs.some(item => !item.data().isComplete)) throw conflict;
+          if (current.docs.some(item => overlaps(toCycle(item.id, item.data()), incoming))) throw conflict;
         }
         tx.set(target, {
-          ...cycleToFirestore(edit.cycle, uid), createdBy: uid, createdAt: serverTimestamp(),
+          ...cycleToFirestore(incoming, uid), createdBy: uid, createdAt: serverTimestamp(),
         });
       } else {
         const ref = cycleRef(edit.cycleId);
         const existing = await tx.get(ref);
         if (edit.kind === 'delete') {
-          if (existing.exists() && !existing.data().isComplete) throw conflict;
-          if (existing.exists()) tx.delete(ref);
+          if (existing.exists()) {
+            const current = toCycle(edit.cycleId, existing.data());
+            if (!current.isComplete || !edit.expected || !sameCycle(current, edit.expected)) throw conflict;
+            tx.delete(ref);
+          }
         } else {
-          if (!existing.exists()) throw conflict;
-          const cycle = toCycle(edit.cycleId, existing.data());
-          if (cycle.endDate && edit.day.date > cycle.endDate) throw conflict;
-          tx.update(ref, cycleToFirestore(applyDay(cycle, edit), uid));
+          const cycle = existing.exists() ? toCycle(edit.cycleId, existing.data()) : null;
+          if (!cycle || !containsDate(cycle, edit.day.date) || getCycleDay(cycle, edit.day.date) !== edit.day.cycleDay) {
+            if (!isAutomaticEntry(edit)) throw conflict;
+          } else {
+            // A superseded automatic entry needs only the receipt below.
+            const updated = applyDay(cycle, edit);
+            if (updated !== cycle) tx.update(ref, cycleToFirestore(updated, uid));
+          }
         }
       }
       if (auth.currentUser?.uid !== uid) throw new Error('Account changed.');
@@ -576,6 +609,11 @@ export const firestoreCycleRepository: CloudRepository = {
         activeCoupleId: parsed.coupleId,
         lastSignedInAt: serverTimestamp(),
       }, { merge: true });
+    }).catch(error => {
+      if (error?.code === 'permission-denied') {
+        throw new Error('Cannot use this invite. Check your account is approved and ask the owner for a fresh code.');
+      }
+      throw error;
     });
 
     return parsed.coupleId;

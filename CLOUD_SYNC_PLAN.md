@@ -456,15 +456,21 @@ Do not merge the cloud-sync branch into `main` until:
 
 ### EAS Channels
 
-The project already has `preview` and `production` EAS channels.
+EAS environments supply variables. Update channels select installed clients.
+The names are **not** interchangeable:
 
-Use them conservatively:
+| Build profile | Environment | Update channel | Android runtime | Data |
+| --- | --- | --- | --- | --- |
+| development | development | dev client | 0.9.0 | local |
+| preview | development | preview | 0.9.0 | local |
+| production | production | production | 0.9.0 | local |
+| dogfood / dogfoodPlay | preview | dogfood | 0.9.1 | family sync |
 
-- Development builds: test Firebase sign-in, native auth configuration, and local device behavior.
-- Preview channel: test with real phones before anything goes to production.
-- Production channel: only after the cloud-sync build has survived preview testing.
-
-For private spouse testing, use a preview/internal build first. Do not test the first cloud migration on the only copy of real data without exporting a JSON backup first.
+Only publish Android cloud updates to `dogfood`. The EAS `preview` **environment**
+contains Dogfood variables including `APP_VARIANT`; never pair it with the
+stable `preview` **channel**. OTA exports do not have a native build profile:
+set the variant explicitly, check the resolved package and runtime first, and
+restart Metro if switching variants. Do not publish a stable OTA as a test.
 
 ### Android Dogfood App
 
@@ -489,7 +495,7 @@ Dogfood builds should:
 
 - Use a separate Firebase Android app registration for `com.daoster.app.dogfood`.
 - Point at a development or dogfood Firebase project/environment.
-- Use the EAS `preview` channel or a dedicated dogfood channel.
+- Use the dedicated `dogfood` channel only.
 - Keep photo storage disabled.
 - Keep remote spouse-update push notifications disabled.
 - Keep local JSON backup/export enabled.
@@ -666,7 +672,7 @@ Implemented on branch `codex/cloud-sync-v1`.
 
 ### Firebase Configuration
 
-Firebase config is read from Expo public env vars into `extra.firebase`:
+Only Dogfood reads Firebase config from Expo public env vars into `extra.firebase`:
 
 ```text
 EXPO_PUBLIC_FIREBASE_API_KEY
@@ -687,7 +693,7 @@ Manual Firebase Console setup still required:
 - Create/register a Firebase Android app for package `com.daoster.app.dogfood`.
 - Enable Firestore.
 - Enable Firebase Auth. Email/password is implemented for dogfood. Google Sign-In app code is implemented but the UI remains disabled until OAuth client IDs are supplied.
-- Before publishing the hardened dogfood rules, create Firestore allowlist documents for each approved tester. Prefer `dogfoodAllowedUsers/{firebase-auth-uid}` with `{ enabled: true }`; `dogfoodAllowedEmails/{exact-auth-email}` with `{ enabled: true }` is also supported. Include the owner and spouse.
+- Before publishing the hardened dogfood rules, confirm `dogfoodAllowedUsers/{firebase-auth-uid}` with boolean `enabled: true` for each intended account, including the owner. Verified email fallback applies only if the UID document does not exist (see Phase 2A).
 - Deploy `firestore.rules`.
 - Add SHA-1/SHA-256 fingerprints required by Google Sign-In. For Play-installed dogfood builds, use the Google Play Console App signing certificate fingerprints for package `com.daoster.app.dogfood`; keeping the EAS upload-key fingerprints registered too is useful for direct/internal builds.
 - Enable the Google provider in Firebase Auth.
@@ -782,7 +788,7 @@ Rules deny by default and enforce:
 - Member role cannot be changed through member updates.
 - Join flow can create only the joining user's `member` record as `member`, tied to a same-batch invite-code use.
 - User profile documents are restricted to non-health account metadata fields.
-- New dogfood user/profile/workspace/member writes require `dogfoodAllowedUsers/{request.auth.uid}` or `dogfoodAllowedEmails/{request.auth.token.email}` with `enabled: true`, so Play crawlers or leaked builds cannot create usable cloud workspaces or join invites unless explicitly allowlisted.
+- Profile access and family data reads/writes require current tester approval as well as the applicable membership/role check. Authentication alone is not authorization.
 - Invitees may read only `couples/{coupleId}/members/{request.auth.uid}` before joining so the client transaction can safely check whether the account is already a member. They cannot list members or read other member documents until active membership exists.
 
 ### Known Limitations / Follow-Up
@@ -791,7 +797,7 @@ Rules deny by default and enforce:
 - Builds predating native Google Sign-In and App Lock still require a native update. Verify the installed native build/runtime before publishing any OTA; do not assume all dogfood installs contain the same modules.
 - Auth persistence uses React Native AsyncStorage. Re-verify restart and OTA behavior on both current devices.
 - User-facing "workspace" copy has been replaced with "family chart"; backend collection names and repository concepts remain stable unless a later migration justifies renaming them.
-- Firestore rules tests were not run against the emulator in this pass. Exact next step: install/run Firebase Emulator Suite, then add `@firebase/rules-unit-testing` cases for owner/member/non-member allow/deny paths using `firestore.rules`.
+- See Phase 2A for current emulator coverage. Live rule publication is separate from OTA delivery.
 - Full E2EE, photo storage, instructor sharing, complex roles, server reminders, and remote push remain deferred.
 
 ## Reliability Pass - November 13, 2026
@@ -854,14 +860,14 @@ References: [Zustand persistence lifecycle](https://zustand.docs.pmnd.rs/referen
   uploading them through another account. The data is not end-to-end encrypted.
 - Each write transaction reads the current cycle and applies the intended day log
   or checkmark, preserving other days and the independent checkmark/log field.
-  Same-field edits use last committed write. Cycle rollover is one transaction.
+  Same-field manual edits use last committed write. Cycle rollover is one transaction.
   The family root has one opaque last-operation receipt per installation under
   `syncReceipts` to handle restarts after server commit but before local acknowledgement.
 - The header shows pending edits or reconnection. Transient failures retry while the
   app runs. No Android background service: force-closing stops sync until next launch.
   Only server-acknowledged data can be restored on a replacement phone. Sync is not
-  versioned backup; retain separate JSON exports. Hard failures (including competing
-  rollovers) halt replay pending review, not an automatic conflict-resolution UI.
+  versioned backup; retain separate JSON exports. See Phase 2B for recovery from
+  competing rollovers and other rejected chart edits.
 - Explicit JSON import: an owner may extend a populated family only when all existing
   cycle IDs and days are preserved. The preview counts additions and flags closing
   the current cycle. Recheck the reviewed history and role at commit; preserve family
@@ -869,6 +875,162 @@ References: [Zustand persistence lifecycle](https://zustand.docs.pmnd.rs/referen
   A legacy cloud test cycle absent from the backup blocks extension; do not delete it
   to bypass this. Empty-family import still requires confirmation. Pause editing on
   older clients while importing. 450-cycle limit remains.
+
+### Phase 2D: Offline replay and backup ownership (December 30, 2026)
+
+Published December 30, 2026 to Android Dogfood 0.9.1. Verified the live
+`dogfood` channel serves update `01a2cb0f-7a67-708e-850f-2c765981bb32`
+(About: `5981bb32`). Device confirmation is pending. No native or Firestore
+rules changes.
+
+- Automatic second peaks only fill an empty, still-eligible day. Recheck the
+  local chart, pending overlay and transaction snapshot. A stale automatic
+  edit is acknowledged without rewriting the cycle. Recognize older queued
+  automation by its generated note, auto flag and absent bleeding selection;
+  manual entries can also carry the auto flag.
+- Bind a staged backup to both the initiating UID and family, even for an
+  empty chart. Recheck after file selection or repair, before showing or
+  confirming the review, and against the user's active family in the upload
+  transaction. Another account in the same family cannot confirm or dismiss it.
+- The original account can resume after restart. A pre-2D cloud import with
+  no recorded owner must be selected again. Pre-sign-in local charts still
+  require explicit upload confirmation after the first verified family snapshot.
+- 183 Jest tests passed, including 13 new regressions. TypeScript, both demo
+  Firestore emulator suites and Android exports with bundle isolation passed.
+
+### Phase 2C: Stable isolation (December 30, 2026)
+
+Published Android Dogfood 0.9.1 / 67e64182. The owner confirmed the session
+persisted and the chart displayed correctly.
+
+- Named EAS builds take precedence over inherited variant variables. Stable
+  uses the existing `com.daoster.app` sandbox. It does not load the Dogfood
+  services file, include Firebase config, link Google Sign-In or include the
+  Firebase/Google sign-in SDKs in its JS bundle. Local startup does not require
+  the Dogfood crypto or biometric modules missing from the stable binary.
+- Cloud activation requires Android, native application ID
+  `com.daoster.app.dogfood`, a matching Expo package and the Dogfood flag.
+  A Dogfood install with incompatible metadata or missing Firebase config
+  cannot switch to editing cached family data as a local chart.
+- Stable keeps the existing version-0 `marquette-storage` key and reads/writes
+  cycles, current cycle ID and settings only. No migration snapshot, auth,
+  pending writes or recovery queue. A family cache or unsent queue blocks
+  hydration without overwriting storage. No change to the Dogfood storage key.
+- Local checks: 170 Jest tests, TypeScript and diff checks. Synthetic tests
+  cover opening a stable chart, local edits, JSON round-trip, CSV and completed
+  cycle PDF generation, plus neutral reminders with mocked native services.
+  Actual Android autolinking output showed Google Sign-In only for Dogfood.
+  Both Hermes exports passed. Source maps showed zero Firebase and Google
+  sign-in modules in stable, both SDKs present in Dogfood.
+- Before merge, use an emulator or spare Android with synthetic data to
+  check a stable upgrade from the prior local release, offline launch, local
+  edits, reminders, exports and rollback. Never uninstall the daily app or
+  clear its storage. Separately verify Dogfood login, unlock and sync on the
+  new code. No device validation is implied by a successful bundle export.
+
+Repeat local bundle checks, once with `VARIANT=stable` and once with
+`VARIANT=dogfood` in a shell without `EAS_BUILD_PROFILE`:
+
+```sh
+APP_VARIANT="$VARIANT" npx --no-install expo config --type public
+APP_VARIANT="$VARIANT" npx --no-install expo-modules-autolinking react-native-config --platform android --json
+APP_VARIANT="$VARIANT" npx --no-install expo export --platform android --source-maps --output-dir "/private/tmp/fidelis-2c-$VARIANT"
+```
+
+Inspect the Android `.hbc.map` sources for `node_modules/@firebase/`,
+`node_modules/firebase/` and `node_modules/@react-native-google-signin/`.
+Keep config output and source maps private.
+
+### Phase 2B: Chart integrity and recovery (December 30, 2026)
+
+Published December 30, 2026 to Android Dogfood 0.9.1. The live manifest for
+`01a2caf0-f2b5-7583-a7e9-ec6dc22191e6` matched the exported bundle and the owner
+confirmed `c22191e6` in About. No rules change or live import.
+
+- End dates are inclusive. A new cycle closes its predecessor the day before
+  the new start. After confirmation when entries will move, split logs by date,
+  keep their fields, renumber the moved days and recompute derived values.
+  Replay splits the latest server cycle inside the transaction. Adding a past
+  cycle checks for overlap locally and again against server data.
+- JSON import, extension and Start Fresh validate history before writes. Require
+  valid dates, distinct IDs and daily dates, no overlapping cycles, correct day
+  indices and matching current cycle. For legacy JSON missing the current-cycle
+  field, infer it only from an otherwise valid history.
+- The picker can offer an in-memory repair when a stored length proves a
+  one-day overlap, a logged day fills a one-day gap, or a misplaced entry belongs
+  in the next cycle. Retain identical boundary duplicates once; reject differences
+  instead of selecting a winner. The repaired copy must validate and the user
+  must opt in. Cancelling leaves the original backup and chart untouched.
+  Existing upload confirmation and owner replacement restrictions still apply.
+- A form draft survives unrelated sync updates. Changed source entries require
+  confirmation before saving over them. Same-field manual writes from separate
+  phones still use last commit wins. Pending deletes require the reviewed closed
+  cycle to match; legacy pending deletes without a comparison copy fail closed.
+- Rejected chart edits (e.g. competing rollovers) and dependent changes stay in
+  device storage, apart from the retry queue. Rebuild from the server snapshot
+  plus remaining edits and continue unrelated uploads. Network failures still
+  retry; permission failures still lock the chart. These checks are client
+  safeguards, not server enforcement against modified clients.
+- After pending changes settle, **Review** is visible only for the verified
+  account and family. Re-enter changes manually where appropriate. Going back
+  keeps the copies; removal requires confirmation and does not change Firestore.
+  Export produces a separate private reference JSON, not an importable backup.
+  Recovery edits are not included in normal backups, not end-to-end encrypted,
+  and cannot be recovered from Firebase after uninstall or device loss.
+
+Local checks: `npm test -- --runInBand --no-watchman` (150 passing),
+`npx --no-install tsc --noEmit`, `git diff --check`, and Android Expo export
+with `APP_VARIANT=dogfood`. Device check after publication, **disposable family
+and synthetic entries only**:
+
+1. Start with the same open cycle on both phones. Put B offline. Start a new
+   cycle on B and save a test note. On A, start a new cycle before reconnecting B.
+2. Reconnect B. Confirm the chart from A is intact, B's rejected changes appear
+   under Review after restart, and a new unrelated edit syncs. Export the saved
+   copies privately, then remove them and verify A's chart is unchanged.
+
+### Phase 2A: Dogfood authorization (December 29, 2026)
+
+Deployed December 29, 2026 (Pacific). Verified the default Firestore release on
+`fidelis-dogfood` against the local rules (ruleset `a051b6f3-4b63-4764-ab5b-af946a733672`).
+Verified the Android `dogfood` channel served runtime `0.9.1`, update
+`01a2c5aa-9f45-7832-9f4c-3577e37f8bd2` (About: `e37f8bd2`), matching the exported bundle.
+The owner reported normal operation after the update. Full two-account
+verification on a disposable family remains separate.
+
+- Prefer explicit Firebase Auth UID approval. If a UID document exists, only boolean
+  `enabled: true` grants access. To revoke, set `enabled: false` rather than deleting
+  the document. If absent, only a verified Firebase email with a matching lowercase
+  `dogfoodAllowedEmails/{email}` document and boolean `enabled: true` qualifies.
+  Revoking a UID overrides a matching email grant. Email/password users without
+  verified addresses need UID approval. This gates Firestore, not creation of Auth
+  accounts. Disabling access cannot erase previously downloaded or offline data.
+- Only an owner can list invites. An approved invitee can get an unexpired,
+  unused invite by its exact document ID. Treat both invite IDs and codes as
+  sensitive. Acceptance writes the caller's member record and consumes the invite
+  together. Clients issue seven-day codes; rules allow up to eight days for clock skew.
+  Creator metadata is immutable; members may still edit chart data and sync receipts.
+- Removal preserves the member record. On an access error, use Retry while online
+  or sign back in. The app rechecks that record before opening the stored family.
+  Removed users return to family selection without rewriting their profile pointer.
+  Only a code created AFTER removal can reactivate the same UID, always as member.
+  After a tester is disabled, re-enabling the UID restores any still-active membership;
+  remove the member too if they must require a new invite.
+
+Run with Java 21 and project dependencies installed; the synthetic project uses
+the emulator only:
+
+```sh
+npx --yes firebase-tools@14 emulators:exec --only firestore --project demo-fidelis-restore "node --test --test-concurrency=1 scripts/test-access-rules.cjs scripts/test-restore-rules.cjs"
+```
+
+Rollout (not automatic): verify intended UID grants, review active members, and
+let outstanding pre-hardening invites expire before sharing more codes. Old rules
+allowed approved users to list invite records. Verify the target project and
+compare the live rules with this branch before publishing Firestore rules only.
+Publish the compatible Android Dogfood OTA separately (no native module changes).
+Smoke-test owner sign-in, edit, removal and fresh rejoin on a disposable family;
+do not remove real members or reset chart data for this test.
 
 ### Start Fresh from Backup (Android Dogfood only)
 
