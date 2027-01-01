@@ -876,11 +876,30 @@ References: [Zustand persistence lifecycle](https://zustand.docs.pmnd.rs/referen
   to bypass this. Empty-family import still requires confirmation. Pause editing on
   older clients while importing. 450-cycle limit remains.
 
+### Phase 2E: Reminder privacy and Android navigation (December 31, 2026)
+
+Release target: Android Dogfood 0.9.1 only. No native or Firestore rules changes.
+
+- After successful store hydration, check existing Android daily requests
+  without delaying startup or asking for permission. Replace only the known
+  old reminder with neutral copy using its existing ID and scheduled time.
+  Remove it if reminders are disabled. A missing request stays missing.
+  Settings changes take priority over a pending read. A native failure can
+  leave an old request in place until a subsequent successful launch.
+- The log form reserves the bottom system inset outside its scroll area.
+  Save Log and Update Log remain reachable with three-button navigation.
+- Repeated the offline stable upgrade on the Android 15 emulator described
+  below. The single 08:15 request retained its ID and alarm time with neutral
+  content after upgrade and cold restart. Verified scheduling, not delivery.
+  Center taps on both actions worked and the edited entry survived restart.
+- Nine new regression cases; 192 Jest tests passed. TypeScript and stable
+  and Dogfood Android exports passed, including bundle isolation checks.
+
 ### Phase 2D: Offline replay and backup ownership (December 30, 2026)
 
 Published December 30, 2026 to Android Dogfood 0.9.1. Verified the live
 `dogfood` channel serves update `01a2cb0f-7a67-708e-850f-2c765981bb32`
-(About: `5981bb32`). Device confirmation is pending. No native or Firestore
+(About: `5981bb32`). The owner confirmed this ID on-device. No native or Firestore
 rules changes.
 
 - Automatic second peaks only fill an empty, still-eligible day. Recheck the
@@ -922,11 +941,29 @@ persisted and the chart displayed correctly.
   Actual Android autolinking output showed Google Sign-In only for Dogfood.
   Both Hermes exports passed. Source maps showed zero Firebase and Google
   sign-in modules in stable, both SDKs present in Dogfood.
-- Before merge, use an emulator or spare Android with synthetic data to
-  check a stable upgrade from the prior local release, offline launch, local
-  edits, reminders, exports and rollback. Never uninstall the daily app or
-  clear its storage. Separately verify Dogfood login, unlock and sync on the
-  new code. No device validation is implied by a successful bundle export.
+- Separately verify Dogfood login, unlock and sync on the new code.
+  Never uninstall the daily app or clear its storage.
+
+#### Stable rehearsal (December 31, 2026)
+
+- Android 15 ARM64 emulator, airplane mode, synthetic data only. Used two
+  test-signed copies of the stable 0.9.0 APK with the same native runtime,
+  package and version code. Installed the original bundle, the stable Hermes
+  export from `df13652`, then the original again with `adb install -r`.
+  This checks bundle compatibility and local storage, not Play delivery,
+  EAS OTA transport, a version-code downgrade or a new native build.
+- Imported one closed and one open cycle via the old JSON picker. The
+  persisted chart and settings were byte-identical after upgrade. A new
+  entry survived offline restart. JSON matched the edited chart and settings,
+  CSV contained both cycles and the PDF parsed as one page. No external
+  sharing was tested. Rollback preserved the edited state byte for byte
+  and the old app displayed the new entry after cold start.
+- Resolved in 2E: an existing daily reminder retained the old wording after
+  upgrade. Changing the time scheduled a neutral reminder. Verified the
+  scheduled request, not notification delivery.
+- Resolved in 2E: on a 720x1520 screen with three-button navigation, the system
+  bar covered most of Save Log / Update Log even at maximum scroll. Also
+  reproduced on the prior stable bundle.
 
 Repeat local bundle checks, once with `VARIANT=stable` and once with
 `VARIANT=dogfood` in a shell without `EAS_BUILD_PROFILE`:

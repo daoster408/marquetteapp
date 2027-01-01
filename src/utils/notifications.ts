@@ -47,16 +47,8 @@ export async function registerForPushNotificationsAsync() {
   return true;
 }
 
-/**
- * Schedule a daily notification
- * @param hour Hour of the day (0-23)
- * @param minute Minute of the day (0-59)
- */
-export async function scheduleDailyReminder(hour: number, minute: number) {
-  // Cancel existing first to avoid duplicates
-  await cancelAllNotifications();
-
-  const identifier = await Notifications.scheduleNotificationAsync({
+function dailyReminder(hour: number, minute: number): Notifications.NotificationRequestInput {
+  return {
     content: {
       title: 'Fidelis',
       body: 'Time to log today.',
@@ -65,17 +57,50 @@ export async function scheduleDailyReminder(hour: number, minute: number) {
     trigger: {
       hour,
       minute,
-      type: Notifications.SchedulableTriggerInputTypes.DAILY, 
+      type: Notifications.SchedulableTriggerInputTypes.DAILY,
     },
-  });
+  };
+}
 
-  return identifier;
+// Explicit changes from Settings take precedence over a pending startup read.
+let reminderRevision = 0;
+
+export async function refreshLegacyDailyReminder(enabled: boolean) {
+  const revision = reminderRevision;
+  try {
+    const requests = await Notifications.getAllScheduledNotificationsAsync();
+    for (const { identifier, content, trigger } of requests) {
+      if (revision !== reminderRevision) return;
+      if (!trigger || !('type' in trigger) || trigger.type !== 'daily' ||
+          !content.title?.startsWith('Time to Log!') ||
+          content.body !== "Don't forget to record your monitor reading today.") continue;
+
+      if (!enabled) {
+        await Notifications.cancelScheduledNotificationAsync(identifier);
+        continue;
+      }
+      // Android replaces the alarm by ID. Keep the actual local schedule
+      // rather than a default or a time imported from another device.
+      await Notifications.scheduleNotificationAsync({
+        ...dailyReminder(trigger.hour, trigger.minute),
+        identifier,
+      });
+    }
+  } catch {
+    // Never block startup or log notification contents. Retry on next launch.
+  }
+}
+
+export async function scheduleDailyReminder(hour: number, minute: number) {
+  await cancelAllNotifications();
+  return Notifications.scheduleNotificationAsync(dailyReminder(hour, minute));
 }
 
 /**
  * Cancel all scheduled notifications
  */
 export async function cancelAllNotifications() {
+  reminderRevision++;
   await Notifications.cancelAllScheduledNotificationsAsync();
 }
 

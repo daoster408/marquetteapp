@@ -151,14 +151,20 @@ No update or Firebase change was published by this reliability pass. Earlier dev
 - [x] Test stable startup without Dogfood native modules and exercise local JSON, CSV, PDF and reminder paths.
 - [x] Verify Android autolinking and both Hermes bundle source maps. 170 tests, TypeScript and diff checks passed.
 - [x] Confirm Android Dogfood 0.9.1 / 67e64182 retained the session and displayed the chart.
-- [ ] Rehearse a stable upgrade and rollback on a spare Android with synthetic data before merge.
+- [x] Rehearse the stable bundle upgrade and rollback offline on an Android 15 emulator with synthetic data (December 31, 2026). See CLOUD_SYNC_PLAN.md for scope.
 
 ### Phase 2D: Offline replay and backup ownership
 - [x] Recheck automatic second peaks locally and at commit. Skip stale automation without overwriting another phone's entry.
 - [x] Restrict staged backups to the initiating account and family, including after restart and during file selection.
 - [x] Add 13 regression tests. Verify 183 Jest tests, TypeScript, both Firestore emulator suites and both Android exports.
 - [x] Publish 2D and verify the Android Dogfood channel serves 0.9.1 / 5981bb32.
-- [ ] Confirm 5981bb32 on-device before merge.
+- [x] Owner confirmed 5981bb32 on-device.
+
+### Phase 2E: Reminder privacy and Android navigation
+- [x] Replace existing legacy Android reminders in place after hydration. Do not create missing reminders or enable disabled ones.
+- [x] Keep Save Log and Update Log clear of three-button navigation using the bottom safe-area inset.
+- [x] Verify both fixes on an offline Android 15 emulator upgrading from stable 0.9.0. Confirm one neutral reminder after restart.
+- [x] Nine new regression cases, 192 Jest tests passing, TypeScript and both Android exports with bundle isolation verified.
 
 ### Build & Deployment
 - [x] Set up EAS Build

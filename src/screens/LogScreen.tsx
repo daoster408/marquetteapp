@@ -13,6 +13,7 @@ import {
   Divider,
 } from 'react-native-paper';
 import DateTimePicker from '@react-native-community/datetimepicker';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useCycleStore } from '../store';
 import { getTodayISO, getCycleDay, parseISODateLocal } from '../utils/marquetteAlgorithm';
 import { COLORS, STRINGS } from '../constants';
@@ -28,6 +29,7 @@ interface Props {
 }
 
 export default function LogScreen({ navigation }: Props) {
+  const { bottom } = useSafeAreaInsets();
   const { getCurrentCycle, logDayForDate, markMonitorReset, toggleIntercourse } = useCycleStore();
 
   const currentCycle = getCurrentCycle();
@@ -201,7 +203,7 @@ export default function LogScreen({ navigation }: Props) {
   }
 
   return (
-    <ScrollView style={styles.container}>
+    <ScrollView style={[styles.container, { marginBottom: bottom }]} keyboardShouldPersistTaps="handled">
       {/* Date Header */}
       <Card style={styles.headerCard}>
         <Card.Content>

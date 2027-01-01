@@ -24,6 +24,7 @@ import { COLORS, STRINGS } from './src/constants';
 import { shouldPromptForMigration } from './src/services/cloudSync/migration';
 import { matchesScope } from './src/services/cloudSync/edits';
 import { initializeAppStore, useCycleStore } from './src/store';
+import { refreshLegacyDailyReminder } from './src/utils/notifications';
 
 // Custom theme
 const theme = {
@@ -232,6 +233,7 @@ export default function App() {
     setStorageError(null);
     try {
       await initializeAppStore();
+      void refreshLegacyDailyReminder(useCycleStore.getState().settings.notificationsEnabled);
       setIsReady(true);
     } catch {
       setStorageError('Saved data could not be opened. Retry without clearing app storage.');
